@@ -34,10 +34,15 @@ impl Hw {
         let ram_mb = sys.total_memory() / 1024 / 1024;
         let cpu_threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
 
+        // Przy kilku kartach NVIDIA bierzemy tę z największym VRAM.
         let nv = nvml_wrapper::Nvml::init().ok().and_then(|n| {
-            let d = n.device_by_index(0).ok()?;
-            let cc = d.cuda_compute_capability().ok().map(|c| format!("{}.{}", c.major, c.minor));
-            Some((d.name().ok()?, d.memory_info().ok()?.total / 1024 / 1024, cc))
+            (0..n.device_count().ok()?)
+                .filter_map(|i| {
+                    let d = n.device_by_index(i).ok()?;
+                    let cc = d.cuda_compute_capability().ok().map(|c| format!("{}.{}", c.major, c.minor));
+                    Some((d.name().ok()?, d.memory_info().ok()?.total / 1024 / 1024, cc))
+                })
+                .max_by_key(|g| g.1)
         });
 
         match nv {

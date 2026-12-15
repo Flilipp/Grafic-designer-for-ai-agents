@@ -40,9 +40,14 @@ impl Config {
     /// `config.json` w katalogu domowym nadpisuje domyślne wartości; brak pliku = domyślne.
     pub fn load() -> Self {
         let h = home();
-        std::fs::read_to_string(h.join("config.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_else(|| Self::default_for(&h))
+        let path = h.join("config.json");
+        match std::fs::read_to_string(&path) {
+            Err(_) => Self::default_for(&h),
+            Ok(txt) => serde_json::from_str(&txt).unwrap_or_else(|e| {
+                // zepsuty config nie może być ignorowany po cichu
+                eprintln!("config.json ({}) jest niepoprawny, używam wartości domyślnych: {e}", path.display());
+                Self::default_for(&h)
+            }),
+        }
     }
 }

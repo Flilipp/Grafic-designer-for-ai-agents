@@ -17,6 +17,12 @@ _tm = types.ModuleType("torchmcubes")
 def _marching_cubes(vol, thresh):
     from skimage import measure
 
+    # otwarcie morfologiczne pola (erozja + dylatacja o 1 voxel): znikają płetwy i drzazgi cieńsze niż ~3 voxele
+    import torch.nn.functional as F
+
+    inside = (vol > thresh)[None, None].float()
+    opened = F.max_pool3d(-F.max_pool3d(-inside, 3, 1, 1), 3, 1, 1)
+    vol = torch.where((inside[0, 0] > 0) & (opened[0, 0] == 0), torch.full_like(vol, thresh - 1.0), vol)
     v, f, _, _ = measure.marching_cubes(vol.cpu().numpy(), thresh)
     # torchmcubes zwraca współrzędne w odwróconej kolejności osi; MarchingCubeHelper odwraca je z powrotem
     return torch.from_numpy(v[:, ::-1].copy()).float(), torch.from_numpy(f.astype(np.int64))
@@ -118,6 +124,19 @@ with torch.no_grad():
     codes = model([image], device=device)
     mesh = model.extract_mesh(codes, not textured, resolution=a.mc_resolution)[0]
 
+# oderwane fragmenty (artefakty marching cubes, np. resztki cienia) odpadają; zostają kawałki >= 5% największego
+dropped = 0
+parts = mesh.split(only_watertight=False)
+if len(parts) > 1:
+    biggest = max(len(p.faces) for p in parts)
+    keep = [p for p in parts if len(p.faces) >= 0.05 * biggest]
+    dropped = len(parts) - len(keep)
+    if dropped:
+        import trimesh as _tm_
+
+        mesh = _tm_.util.concatenate(keep)
+print("komponenty:", len(parts), "odrzucone:", dropped, file=sys.stderr)
+
 if a.faces and len(mesh.faces) > a.faces:
     orig = mesh
     mesh = orig.simplify_quadric_decimation(face_count=a.faces)
@@ -158,6 +177,7 @@ print("RESULT " + json.dumps({
     "bounds": mesh.bounds.round(3).tolist(),
     "secs": round(time.time() - t0, 1),
     "device": device,
+    "components_dropped": dropped,
     "textured": textured,
     "texture_res": a.texture_res,
 }))

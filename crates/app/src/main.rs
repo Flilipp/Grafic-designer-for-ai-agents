@@ -45,7 +45,12 @@ fn main() -> anyhow::Result<()> {
     }
     eframe::run_native(
         "Truchan",
-        eframe::NativeOptions { viewport: eframe::egui::ViewportBuilder::default().with_inner_size([960.0, 720.0]), ..Default::default() },
+        eframe::NativeOptions {
+            viewport: eframe::egui::ViewportBuilder::default().with_inner_size([960.0, 720.0]),
+            // wgpu (DX12/Vulkan): renderer OpenGL dawał puste okno na hybrydowej grafice AMD iGPU + NVIDIA
+            renderer: eframe::Renderer::Wgpu,
+            ..Default::default()
+        },
         Box::new(move |cc| {
             egui_extras::install_image_loaders(&cc.egui_ctx);
             Ok(Box::new(gui::GuiApp::new(core)))

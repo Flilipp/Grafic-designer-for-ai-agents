@@ -11,7 +11,29 @@ enum Tab {
     Settings,
 }
 
+/// Dane z dysku odświeżane co 2 s zamiast w każdej klatce.
+struct Cache {
+    at: std::time::Instant,
+    checkpoints: Vec<String>,
+    styles: Vec<String>,
+    assets: Vec<crate::core::Asset>,
+    model3d: bool,
+}
+
+impl Cache {
+    fn load(core: &Core) -> Self {
+        Cache {
+            at: std::time::Instant::now(),
+            checkpoints: core.list_models().into_iter().filter(|m| m.kind == "checkpoint").map(|m| m.name).collect(),
+            styles: core.styles().into_iter().map(|s| s.name).collect(),
+            assets: core.assets(),
+            model3d: core.model3d_ready(),
+        }
+    }
+}
+
 pub struct GuiApp {
+    cache: Cache,
     core: Arc<Core>,
     tab: Tab,
     prompt: String,
@@ -42,8 +64,14 @@ fn uri(p: &str) -> String {
 impl GuiApp {
     pub fn new(core: Arc<Core>) -> Self {
         GuiApp {
+            cache: Cache::load(&core),
             core,
-            tab: Tab::Generate,
+            tab: match std::env::var("TRUCHAN_TAB").as_deref() {
+                Ok("library") => Tab::Library,
+                Ok("diag") => Tab::Diagnostics,
+                Ok("settings") => Tab::Settings,
+                _ => Tab::Generate,
+            },
             prompt: String::new(),
             negative: String::new(),
             mode: "auto".into(),
@@ -97,25 +125,28 @@ impl GuiApp {
                 self.refs.push(RefImage { path: p.to_string_lossy().into_owned(), mode: "img2img".into(), strength: 0.6 });
             }
         }
-        let models: Vec<String> = self.core.list_models().into_iter().filter(|m| m.kind == "checkpoint").map(|m| m.name).collect();
+        let models = self.cache.checkpoints.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.label("Prompt");
             ui.add(egui::TextEdit::multiline(&mut self.prompt).desired_rows(3).desired_width(f32::INFINITY));
             ui.label("Negatywny prompt");
             ui.add(egui::TextEdit::singleline(&mut self.negative).desired_width(f32::INFINITY));
             ui.horizontal(|ui| {
-                egui::ComboBox::from_label("tryb").selected_text(&self.mode).show_ui(ui, |ui| {
+                ui.label("tryb");
+                egui::ComboBox::from_id_salt("tryb").selected_text(&self.mode).show_ui(ui, |ui| {
                     for m in ["auto", "draft", "final"] {
                         ui.selectable_value(&mut self.mode, m.to_string(), m);
                     }
                 });
-                egui::ComboBox::from_label("styl").selected_text(if self.style.is_empty() { "-" } else { &self.style }).show_ui(ui, |ui| {
+                ui.label("styl");
+                egui::ComboBox::from_id_salt("styl").selected_text(if self.style.is_empty() { "-" } else { &self.style }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.style, String::new(), "-");
-                    for s in self.core.styles() {
-                        ui.selectable_value(&mut self.style, s.name.clone(), s.name);
+                    for s in self.cache.styles.clone() {
+                        ui.selectable_value(&mut self.style, s.clone(), s);
                     }
                 });
-                egui::ComboBox::from_label("model").selected_text(if self.model.is_empty() { "(pierwszy)" } else { &self.model }).show_ui(ui, |ui| {
+                ui.label("model");
+                egui::ComboBox::from_id_salt("model").selected_text(if self.model.is_empty() { "(pierwszy)" } else { &self.model }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.model, String::new(), "(pierwszy)");
                     for m in &models {
                         ui.selectable_value(&mut self.model, m.clone(), m);
@@ -191,7 +222,7 @@ impl GuiApp {
                     if ui.button("Wytnij tło (alfa)").clicked() {
                         op = Some(vec!["alpha".into()]);
                     }
-                    if ui.add_enabled(self.core.model3d_ready(), egui::Button::new("Model 3D (GLB)")).clicked() {
+                    if ui.add_enabled(self.cache.model3d, egui::Button::new("Model 3D (GLB)")).clicked() {
                         op = Some(vec!["model3d".into()]);
                     }
                     if let Some(ops) = op {
@@ -217,18 +248,24 @@ impl GuiApp {
     }
 
     fn library_tab(&mut self, ui: &mut egui::Ui) {
-        let assets = self.core.assets();
+        let assets = self.cache.assets.clone();
         if assets.is_empty() {
             ui.label("Brak zasobów w manifeście.");
         }
+        // stała liczba kolumn zależna od szerokości okna (zagnieżdżone `vertical` w `horizontal_wrapped` nie zawija się)
+        let cols = ((ui.available_width() / 196.0) as usize).max(1);
         egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for a in assets {
+            egui::Grid::new("library").spacing([12.0, 12.0]).show(ui, |ui| {
+                for (i, a) in assets.iter().enumerate() {
                     ui.vertical(|ui| {
-                        ui.add(egui::Image::new(uri(&a.thumb_path)).max_width(180.0));
-                        ui.label(format!("{} {}", a.mode, a.style.clone().unwrap_or_default()));
-                        ui.label(a.prompt.chars().take(30).collect::<String>());
+                        ui.add(egui::Image::new(uri(&a.thumb_path)).fit_to_exact_size(egui::vec2(180.0, 180.0)));
+                        let badge = if a.mesh.contains_key("glb") { " | model 3D" } else { "" };
+                        ui.label(format!("{} {}x{}{badge}", a.mode, a.width, a.height));
+                        ui.label(a.prompt.chars().take(26).collect::<String>());
                     });
+                    if (i + 1) % cols == 0 {
+                        ui.end_row();
+                    }
                 }
             });
         });
@@ -260,10 +297,10 @@ impl GuiApp {
 
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         let h = &self.core.hw;
-        ui.label(format!("GPU: {:?} ({} MB VRAM, cc {:?})", h.gpu_name, h.vram_mb, h.compute_capability));
+        ui.label(format!("GPU: {} ({} MB VRAM, cc {})", h.gpu_name.as_deref().unwrap_or("brak karty NVIDIA"), h.vram_mb, h.compute_capability.as_deref().unwrap_or("-")));
         ui.label(format!("CPU: {} wątków, RAM: {} MB", h.cpu_threads, h.ram_mb));
         ui.label(format!("Backend: {:?}, profil: {:?}", h.backend, h.profile));
-        ui.label(format!("sd: {:?}", h.sd_exe(&self.core.cfg.bin_dir)));
+        ui.label(format!("sd: {}", h.sd_exe(&self.core.cfg.bin_dir).map_or("nie znaleziono (fetch-binaries.ps1)".to_string(), |p| p.display().to_string())));
         ui.separator();
         ui.label(format!("modele: {}", self.core.cfg.models_dir.display()));
         ui.label(format!("dane: {}", self.core.cfg.data_dir.display()));
@@ -305,12 +342,16 @@ impl GuiApp {
 
 impl eframe::App for GuiApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.cache.at.elapsed() > std::time::Duration::from_secs(2) {
+            self.cache = Cache::load(&self.core);
+        }
         if let Some(rx) = &self.rx {
             if let Ok(res) = rx.try_recv() {
                 match res {
                     Ok(r) => {
                         self.status = "Gotowe".into();
                         self.last = Some(r);
+                        self.cache = Cache::load(&self.core);
                     }
                     Err(e) => self.status = format!("Błąd: {e}"),
                 }

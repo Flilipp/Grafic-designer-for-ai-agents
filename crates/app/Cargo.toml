@@ -16,5 +16,6 @@ rayon = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "macros"] }
 tokio-stream = "0.1"
 axum = "0.8"
-eframe = "0.32"
+eframe = { version = "0.32", default-features = false, features = ["wgpu", "default_fonts", "accesskit"] }
+wgpu = { version = "25", default-features = false, features = ["dx12", "wgsl"] }
 egui_extras = { version = "0.32", features = ["all_loaders"] }

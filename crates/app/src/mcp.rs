@@ -126,6 +126,18 @@ pub fn handle(core: &Core, req: &Value) -> Option<Value> {
     }
 }
 
+/// Pojedyncza wiadomość albo tablica (batch JSON-RPC). `None` gdy same powiadomienia.
+pub fn handle_any(core: &Core, req: &Value) -> Option<Value> {
+    match req.as_array() {
+        Some(items) if items.is_empty() => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"pusty batch"}})),
+        Some(items) => {
+            let out: Vec<Value> = items.iter().filter_map(|r| handle(core, r)).collect();
+            (!out.is_empty()).then(|| Value::Array(out))
+        }
+        None => handle(core, req),
+    }
+}
+
 /// Transport stdio: jedna wiadomość JSON na linię.
 pub fn serve_stdio(core: Arc<Core>) {
     use std::io::{BufRead, Write};
@@ -135,7 +147,7 @@ pub fn serve_stdio(core: Arc<Core>) {
             continue;
         }
         let resp = match serde_json::from_str::<Value>(&line) {
-            Ok(v) => handle(&core, &v),
+            Ok(v) => handle_any(&core, &v),
             Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})),
         };
         if let Some(r) = resp {
@@ -147,9 +159,10 @@ pub fn serve_stdio(core: Arc<Core>) {
 
 // ---------- HTTP ----------
 use axum::{
-    extract::{Query, State},
-    http::StatusCode,
-    response::{sse::Event, IntoResponse, Sse},
+    extract::{Query, Request, State},
+    http::{header, StatusCode},
+    middleware::{from_fn_with_state, Next},
+    response::{sse::Event, IntoResponse, Response, Sse},
     routing::{get, post},
     Json, Router,
 };
@@ -163,8 +176,26 @@ struct Http {
     next: std::sync::atomic::AtomicU64,
 }
 
+/// Ochrona przed DNS rebinding i żądaniami ze stron WWW: serwer nie ma uwierzytelniania, więc przyjmujemy
+/// wyłącznie nagłówek Host równy adresowi lokalnemu oraz brak (albo lokalny) Origin.
+async fn local_only(State(port): State<u16>, req: Request, next: Next) -> Response {
+    // w osobnym bloku: pożyczka `req` nie może przeżyć `.await` (Body nie jest Sync, future przestałby być Send)
+    let (host_ok, origin_ok) = {
+        let h = |name| req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_owned);
+        (
+            h(header::HOST).is_some_and(|v| v == format!("127.0.0.1:{port}") || v == format!("localhost:{port}")),
+            h(header::ORIGIN).is_none_or(|o| o.starts_with("http://127.0.0.1") || o.starts_with("http://localhost")),
+        )
+    };
+    if host_ok && origin_ok {
+        next.run(req).await
+    } else {
+        StatusCode::FORBIDDEN.into_response()
+    }
+}
+
 async fn run_handle(core: Arc<Core>, v: Value) -> Option<Value> {
-    tokio::task::spawn_blocking(move || handle(&core, &v)).await.ok().flatten()
+    tokio::task::spawn_blocking(move || handle_any(&core, &v)).await.ok().flatten()
 }
 
 async fn post_mcp(State(s): State<Arc<Http>>, Json(v): Json<Value>) -> impl IntoResponse {
@@ -183,13 +214,15 @@ async fn sse(State(s): State<Arc<Http>>) -> Sse<impl tokio_stream::Stream<Item =
 }
 
 async fn post_msg(State(s): State<Arc<Http>>, Query(q): Query<HashMap<String, String>>, Json(v): Json<Value>) -> StatusCode {
-    let Some(tx) = q.get("sessionId").and_then(|id| s.sessions.lock().unwrap().get(id).cloned()) else {
-        return StatusCode::NOT_FOUND;
-    };
-    let core = s.core.clone();
+    let Some(sid) = q.get("sessionId").cloned() else { return StatusCode::NOT_FOUND };
+    let Some(tx) = s.sessions.lock().unwrap().get(&sid).cloned() else { return StatusCode::NOT_FOUND };
+    let st = s.clone();
     tokio::spawn(async move {
-        if let Some(r) = run_handle(core, v).await {
-            let _ = tx.send(("message".into(), r.to_string()));
+        if let Some(r) = run_handle(st.core.clone(), v).await {
+            // zamknięty strumień SSE: usuwamy sesję, żeby mapa nie rosła w nieskończoność
+            if tx.send(("message".into(), r.to_string())).is_err() {
+                st.sessions.lock().unwrap().remove(&sid);
+            }
         }
     });
     StatusCode::ACCEPTED
@@ -198,7 +231,7 @@ async fn post_msg(State(s): State<Arc<Http>>, Query(q): Query<HashMap<String, St
 /// Nasłuchuje wyłącznie na 127.0.0.1.
 pub async fn serve_http(core: Arc<Core>, port: u16) -> anyhow::Result<()> {
     let st = Arc::new(Http { core, sessions: Default::default(), next: Default::default() });
-    let app = Router::new().route("/mcp", post(post_mcp)).route("/sse", get(sse)).route("/messages", post(post_msg)).with_state(st);
+    let app = Router::new().route("/mcp", post(post_mcp)).route("/sse", get(sse)).route("/messages", post(post_msg)).layer(from_fn_with_state(port, local_only)).with_state(st);
     let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     axum::serve(l, app).await?;
     Ok(())
@@ -225,6 +258,23 @@ mod tests {
         assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn batch_and_notifications() {
+        let c = core();
+        let b = json!([{"jsonrpc":"2.0","id":1,"method":"ping"},{"jsonrpc":"2.0","method":"notifications/initialized"},{"jsonrpc":"2.0","id":2,"method":"tools/list"}]);
+        let r = handle_any(&c, &b).unwrap();
+        assert_eq!(r.as_array().unwrap().len(), 2);
+        assert!(handle_any(&c, &json!([{"jsonrpc":"2.0","method":"notifications/initialized"}])).is_none());
+        assert_eq!(handle_any(&c, &json!([])).unwrap()["error"]["code"], -32600);
+    }
+
+    #[test]
+    fn reference_only_needs_path() {
+        let r: crate::core::GenRequest = serde_json::from_value(json!({"prompt":"x","references":[{"path":"a.png"}]})).unwrap();
+        assert_eq!(r.references[0].mode, "img2img");
+        assert!((r.references[0].strength - 0.6).abs() < 1e-6);
     }
 
     #[test]

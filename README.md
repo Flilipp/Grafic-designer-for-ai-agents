@@ -43,6 +43,14 @@ HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nas�
 Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `save_style_preset`, `get_system_capabilities`, `list_models`.
 `generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku. Zatwierdzony szkic powiększasz bez zmiany kompozycji: `upscale_asset` (ESRGAN 4x) albo `generate_asset` z tym samym promptem i seedem, `mode=final`, rozmiarem szkicu i `hires_scale=2` (siła dopracowania `hires_strength`, domyślnie 0.4). Sam `mode=final` w innym rozmiarze daje inną scenę; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
+## Bezpieczeństwo i niezawodność
+- Serwer HTTP nasłuchuje tylko na 127.0.0.1 i odrzuca żądania z obcym nagłówkiem `Host` lub `Origin` (ochrona przed DNS rebinding i stronami WWW). Nie ma uwierzytelniania, więc nie wystawiaj portu na zewnątrz.
+- Worker i jego procesy potomne (`sd`, `python`) żyją w obiekcie zadania Windows: ubicie albo awaria aplikacji zabija całe drzewo i zwalnia GPU.
+- Manifest jest bezpieczny dla wielu procesów naraz (GUI, `--mcp-stdio`, `--mcp-http`): blokada pliku, odczyt przed zapisem. Uszkodzony `manifest.json` jest kopiowany do `manifest.json.corrupt-*`, a nie nadpisywany.
+- GUI używa renderera wgpu (DirectX 12). Renderer OpenGL dawał puste okno na hybrydowej grafice AMD iGPU + NVIDIA.
+- `fetch-binaries.ps1` weryfikuje sumy SHA-256 z API GitHuba.
+- Modele z dyfuzją destylowaną (FLUX schnell) pracują z cfg 1.0, więc negatywny prompt nie ma wpływu na wynik.
+
 ## Stan i ograniczenia
 - Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.
 - ControlNet działa (SD 1.5 + `control_v11p_sd15_canny`, test: kontury z mapy krawędzi zachowane); obraz sterujący musi być gotową mapą krawędzi/głębi (sd-cli nie ma preprocessingu), a FLUX nie jest wspierany.

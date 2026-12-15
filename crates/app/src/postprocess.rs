@@ -138,6 +138,72 @@ pub fn remove_background(img: &RgbImage, tolerance: f32, strip_shadows: bool) ->
     })
 }
 
+/// Czyści maskę obiektu: otwarcie morfologiczne (usuwa cienkie wypustki i drobinki cienia mniejsze niż ~2r px),
+/// potem zostaje tylko największy spójny kawałek. Alfa pikseli, które zostają, nie jest zmieniana.
+pub fn clean_alpha(img: &mut RgbaImage, r: u32) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut m: Vec<bool> = img.pixels().map(|p| p.0[3] > 8).collect();
+    let step = |m: &Vec<bool>, want: bool| -> Vec<bool> {
+        // want=true: dylatacja (jakikolwiek sąsiad), want=false: erozja (wszyscy sąsiedzi)
+        let mut out = vec![false; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                let mut any = false;
+                let mut all = true;
+                for dy in -1i64..=1 {
+                    for dx in -1i64..=1 {
+                        let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                        let v = nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h && m[ny as usize * w + nx as usize];
+                        any |= v;
+                        all &= v;
+                    }
+                }
+                out[y * w + x] = if want { any } else { all };
+            }
+        }
+        out
+    };
+    for _ in 0..r {
+        m = step(&m, false);
+    }
+    for _ in 0..r {
+        m = step(&m, true);
+    }
+    // największy spójny kawałek (4-sąsiedztwo)
+    let mut label = vec![0u32; w * h];
+    let (mut best, mut best_n, mut next) = (0u32, 0usize, 1u32);
+    for start in 0..w * h {
+        if !m[start] || label[start] != 0 {
+            continue;
+        }
+        let (mut stack, mut n) = (vec![start], 0usize);
+        label[start] = next;
+        while let Some(i) = stack.pop() {
+            n += 1;
+            let (x, y) = (i % w, i / w);
+            for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < w && (ny as usize) < h {
+                    let j = ny as usize * w + nx as usize;
+                    if m[j] && label[j] == 0 {
+                        label[j] = next;
+                        stack.push(j);
+                    }
+                }
+            }
+        }
+        if n > best_n {
+            (best, best_n) = (next, n);
+        }
+        next += 1;
+    }
+    for (i, p) in img.pixels_mut().enumerate() {
+        if label[i] != best {
+            p.0[3] = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,5 +251,27 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         assert_eq!(out.get_pixel(20, 20).0[3], 255);
         assert_eq!(out.get_pixel(32, 32).0[3], 255, "biel otoczona obiektem nie jest tłem");
+    }
+
+    #[test]
+    fn clean_alpha_drops_slivers_and_specks() {
+        let mut img = RgbaImage::from_pixel(80, 80, Rgba([0, 0, 0, 0]));
+        for y in 20..60 {
+            for x in 20..60 {
+                img.put_pixel(x, y, Rgba([200, 30, 30, 255])); // obiekt
+            }
+        }
+        for x in 60..78 {
+            img.put_pixel(x, 40, Rgba([200, 30, 30, 255])); // cienka drzazga przy obiekcie
+        }
+        for y in 2..6 {
+            for x in 2..6 {
+                img.put_pixel(x, y, Rgba([200, 30, 30, 255])); // oderwana plamka
+            }
+        }
+        clean_alpha(&mut img, 2);
+        assert_eq!(img.get_pixel(40, 40).0[3], 255, "obiekt zostaje");
+        assert_eq!(img.get_pixel(70, 40).0[3], 0, "drzazga znika");
+        assert_eq!(img.get_pixel(3, 3).0[3], 0, "plamka znika");
     }
 }

@@ -11,11 +11,90 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Mutex};
 use std::time::Duration;
 
+// ---------- Job Object: zabicie workera zabija też jego potomków (sd.exe, python) ----------
+
+mod job {
+    use std::ffi::c_void;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Basic {
+        per_process_time: i64,
+        per_job_time: i64,
+        limit_flags: u32,
+        min_ws: usize,
+        max_ws: usize,
+        active_limit: u32,
+        affinity: usize,
+        priority: u32,
+        scheduling: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct Extended {
+        basic: Basic,
+        io: [u64; 6],
+        process_mem: usize,
+        job_mem: usize,
+        peak_process: usize,
+        peak_job: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(job: *mut c_void, class: i32, info: *mut c_void, len: u32) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn TerminateJobObject(job: *mut c_void, code: u32) -> i32;
+        fn CloseHandle(h: *mut c_void) -> i32;
+    }
+
+    /// Zamknięcie ostatniego uchwytu (także gdy aplikacja się wywróci) zabija cały job.
+    pub struct Job(usize);
+
+    impl Job {
+        /// None, gdy system odmówi (np. zagnieżdżone joby): wtedy działamy bez tej ochrony.
+        pub fn new_for(process: *mut c_void) -> Option<Job> {
+            unsafe {
+                let h = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+                if h.is_null() {
+                    return None;
+                }
+                let mut info = Extended::default();
+                info.basic.limit_flags = 0x2000; // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+                let ok = SetInformationJobObject(h, 9, &mut info as *mut _ as *mut c_void, std::mem::size_of::<Extended>() as u32) != 0
+                    && AssignProcessToJobObject(h, process) != 0;
+                if ok {
+                    Some(Job(h as usize))
+                } else {
+                    CloseHandle(h);
+                    None
+                }
+            }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                TerminateJobObject(self.0 as *mut c_void, 1);
+            }
+        }
+    }
+
+    impl Drop for Job {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0 as *mut c_void);
+            }
+        }
+    }
+}
+
 // ---------- Worker ----------
 
 struct Worker {
     exe: PathBuf,
-    child: Option<(Child, ChildStdin, mpsc::Receiver<String>)>,
+    child: Option<(Child, ChildStdin, mpsc::Receiver<String>, Option<job::Job>)>,
     next_id: u64,
 }
 
@@ -38,12 +117,16 @@ impl Worker {
                 }
             }
         });
-        self.child = Some((c, stdin, rx));
+        let job = job::Job::new_for(std::os::windows::io::AsRawHandle::as_raw_handle(&c));
+        self.child = Some((c, stdin, rx, job));
         Ok(())
     }
 
     fn kill(&mut self) {
-        if let Some((mut c, _, _)) = self.child.take() {
+        if let Some((mut c, _, _, job)) = self.child.take() {
+            if let Some(j) = &job {
+                j.terminate(); // także sd.exe / python pod workerem
+            }
             let _ = c.kill();
             let _ = c.wait();
         }
@@ -59,7 +142,7 @@ impl Worker {
         self.next_id += 1;
         let id = self.next_id;
         let line = serde_json::to_string(&Request { id, job }).unwrap();
-        let (_, stdin, rx) = self.child.as_mut().unwrap();
+        let (_, stdin, rx, _) = self.child.as_mut().unwrap();
         if writeln!(stdin, "{line}").and_then(|_| stdin.flush()).is_err() {
             self.kill();
             return err("worker_crashed", "worker nie żyje; zostanie uruchomiony ponownie przy następnym zadaniu".into());
@@ -117,9 +200,19 @@ pub struct Asset {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RefImage {
     pub path: String,
-    /// img2img | style  (structure/canny/depth: Etap 2)
+    /// img2img | style | canny | depth | structure
+    #[serde(default = "default_ref_mode")]
     pub mode: String,
+    #[serde(default = "default_ref_strength")]
     pub strength: f32,
+}
+
+fn default_ref_mode() -> String {
+    "img2img".into()
+}
+
+fn default_ref_strength() -> f32 {
+    0.6
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -192,7 +285,7 @@ pub struct Core {
     pub cfg: Config,
     pub hw: Hw,
     worker: Mutex<Worker>,
-    manifest: Mutex<Vec<Asset>>,
+    manifest: Mutex<Store>,
     pending: AtomicUsize,
     counter: AtomicU64,
 }
@@ -228,20 +321,109 @@ fn builtin_styles() -> Vec<StylePreset> {
     .to_vec()
 }
 
+struct Store {
+    items: Vec<Asset>,
+    mtime: Option<std::time::SystemTime>,
+}
+
+/// Blokada między procesami: plik tworzony atomowo (`create_new`). Zapomniana blokada starsza niż 30 s jest usuwana.
+struct FileLock(PathBuf);
+
+impl FileLock {
+    fn acquire(path: &Path) -> Result<FileLock, String> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+                Ok(_) => return Ok(FileLock(path.to_path_buf())),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let stale = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(30));
+                    if stale {
+                        let _ = std::fs::remove_file(path);
+                    } else if std::time::Instant::now() > deadline {
+                        return Err("manifest jest zablokowany przez inny proces".into());
+                    } else {
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 impl Core {
     pub fn new(cfg: Config) -> Self {
         let hw = Hw::detect();
-        let manifest = std::fs::read_to_string(cfg.data_dir.join("manifest.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        Core {
+        let core = Core {
             worker: Mutex::new(Worker { exe: cfg.worker_exe.clone(), child: None, next_id: 0 }),
             cfg,
             hw,
-            manifest: Mutex::new(manifest),
+            manifest: Mutex::new(Store { items: Vec::new(), mtime: None }),
             pending: AtomicUsize::new(0),
             counter: AtomicU64::new(0),
+        };
+        core.sweep_empty_asset_dirs();
+        core
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.cfg.data_dir.join("manifest.json")
+    }
+
+    /// Wczytuje manifest z dysku, jeśli zmienił go inny proces (GUI, agent przez stdio, serwer HTTP).
+    /// Uszkodzony plik jest kopiowany obok, a nie nadpisywany pustą listą.
+    fn sync(&self, st: &mut Store) {
+        let p = self.manifest_path();
+        let mt = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        if mt == st.mtime {
+            return;
+        }
+        st.mtime = mt;
+        match std::fs::read_to_string(&p) {
+            Err(_) => st.items.clear(), // brak pliku = pusta biblioteka
+            Ok(txt) => match serde_json::from_str::<Vec<Asset>>(&txt) {
+                Ok(v) => st.items = v,
+                Err(e) => {
+                    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+                    let bak = self.cfg.data_dir.join(format!("manifest.json.corrupt-{stamp}"));
+                    eprintln!("manifest.json jest uszkodzony ({e}); kopia: {}", bak.display());
+                    let _ = std::fs::copy(&p, &bak);
+                }
+            },
+        }
+    }
+
+    fn read<R>(&self, f: impl FnOnce(&[Asset]) -> R) -> R {
+        let mut st = self.manifest.lock().unwrap();
+        self.sync(&mut st);
+        f(&st.items)
+    }
+
+    /// Zmiana manifestu: blokada pliku między procesami, świeży odczyt, zmiana, atomowy zapis.
+    fn mutate<R>(&self, f: impl FnOnce(&mut Vec<Asset>) -> Result<R, String>) -> Result<R, String> {
+        std::fs::create_dir_all(&self.cfg.data_dir).map_err(|e| e.to_string())?;
+        let _lock = FileLock::acquire(&self.cfg.data_dir.join("manifest.lock"))?;
+        let mut st = self.manifest.lock().unwrap();
+        self.sync(&mut st);
+        let r = f(&mut st.items)?;
+        let tmp = self.cfg.data_dir.join("manifest.json.tmp");
+        std::fs::write(&tmp, serde_json::to_string_pretty(&st.items).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, self.manifest_path()).map_err(|e| e.to_string())?;
+        st.mtime = std::fs::metadata(self.manifest_path()).and_then(|m| m.modified()).ok();
+        Ok(r)
+    }
+
+    /// Puste foldery zasobów po przerwanych generacjach (np. ubita aplikacja) nie mają wpisu w manifeście.
+    fn sweep_empty_asset_dirs(&self) {
+        let Ok(rd) = std::fs::read_dir(self.cfg.data_dir.join("assets")) else { return };
+        for e in rd.flatten() {
+            let _ = std::fs::remove_dir(e.path()); // remove_dir usuwa wyłącznie puste foldery
         }
     }
 
@@ -289,7 +471,7 @@ impl Core {
             "worker_exe_exists": self.cfg.worker_exe.is_file(),
             "model3d_ready": self.model3d_ready(),
             "queue_pending": self.pending.load(Ordering::SeqCst),
-            "assets_in_manifest": self.manifest.lock().unwrap().len(),
+            "assets_in_manifest": self.read(|m| m.len()),
             "models": { "checkpoints": count("checkpoint"), "loras": count("lora") },
             "models_dir": self.cfg.models_dir,
             "styles": self.styles().iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
@@ -298,18 +480,13 @@ impl Core {
 
     pub fn search(&self, query: &str, tag: Option<&str>, style: Option<&str>, limit: usize) -> Vec<Asset> {
         let words: Vec<String> = query.to_lowercase().split_whitespace().map(String::from).collect();
-        let mut v: Vec<Asset> = self
-            .manifest
-            .lock()
-            .unwrap()
-            .iter()
+        let mut v: Vec<Asset> = self.read(|m| m.to_vec()).into_iter()
             .filter(|a| {
                 let hay = format!("{} {} {}", a.prompt, a.tags.join(" "), a.style.clone().unwrap_or_default()).to_lowercase();
                 words.iter().all(|w| hay.contains(w))
                     && tag.map_or(true, |t| a.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
                     && style.map_or(true, |s| a.style.as_deref().is_some_and(|x| x.eq_ignore_ascii_case(s)))
             })
-            .cloned()
             .collect();
         v.sort_by(|a, b| b.created.cmp(&a.created));
         v.truncate(limit);
@@ -317,22 +494,31 @@ impl Core {
     }
 
     pub fn assets(&self) -> Vec<Asset> {
-        let mut v = self.manifest.lock().unwrap().clone();
+        let mut v = self.read(|m| m.to_vec());
         v.sort_by(|a, b| b.created.cmp(&a.created));
         v
     }
 
-    fn save_manifest(&self, m: &[Asset]) -> std::io::Result<()> {
-        std::fs::create_dir_all(&self.cfg.data_dir)?;
-        let tmp = self.cfg.data_dir.join("manifest.json.tmp");
-        std::fs::write(&tmp, serde_json::to_string_pretty(m).unwrap())?;
-        std::fs::rename(tmp, self.cfg.data_dir.join("manifest.json"))
+    /// Usuwa zasób z manifestu i jego folder (tylko wewnątrz data/assets).
+    pub fn delete_asset(&self, id: &str) -> Result<(), String> {
+        let a = self.mutate(|m| {
+            let pos = m.iter().position(|a| a.id == id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
+            Ok(m.remove(pos))
+        })?;
+        let root = self.cfg.data_dir.join("assets");
+        if let Some(dir) = Path::new(&a.image_path).parent() {
+            if dir.starts_with(&root) && dir != root {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+        Ok(())
     }
 
-    pub fn add_asset(&self, a: Asset) -> std::io::Result<()> {
-        let mut m = self.manifest.lock().unwrap();
-        m.push(a);
-        self.save_manifest(&m)
+    pub fn add_asset(&self, a: Asset) -> Result<(), String> {
+        self.mutate(|m| {
+            m.push(a);
+            Ok(())
+        })
     }
 
     /// Argumenty modelu dla sd.cpp. .gguf = diffusion-model (Flux) z towarzyszami z vae/ i text_encoders/.
@@ -372,16 +558,15 @@ impl Core {
     }
 
     pub fn get_asset(&self, id: &str) -> Option<Asset> {
-        self.manifest.lock().unwrap().iter().find(|a| a.id == id).cloned()
+        self.read(|m| m.iter().find(|a| a.id == id).cloned())
     }
 
     fn update_asset(&self, id: &str, f: impl FnOnce(&mut Asset)) -> Result<Asset, String> {
-        let mut m = self.manifest.lock().unwrap();
-        let a = m.iter_mut().find(|a| a.id == id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
-        f(a);
-        let a = a.clone();
-        self.save_manifest(&m).map_err(|e| e.to_string())?;
-        Ok(a)
+        self.mutate(|m| {
+            let a = m.iter_mut().find(|a| a.id == id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
+            f(a);
+            Ok(a.clone())
+        })
     }
 
     /// ops: seamless -> pbr -> alpha (kolejność wymuszona; PBR liczone z wersji bezszwowej, jeśli powstała).
@@ -432,7 +617,11 @@ impl Core {
         }
         .ok_or_else(|| format!("brak modelu ESRGAN w {}\\upscale (np. RealESRGAN_x4plus.pth)", self.cfg.models_dir.display()))?;
         let sd_exe = self.hw.sd_exe(&self.cfg.bin_dir).ok_or("brak sd.exe (uruchom fetch-binaries.ps1)")?;
-        let new_id = format!("{}u", src.id);
+        let side = src.width.max(src.height) as u64 * 4u64.pow(repeats);
+        if side > 8192 {
+            return Err(format!("wynik miałby {side} px po dłuższym boku (limit 8192); użyj repeats=1 albo mniejszego zasobu"));
+        }
+        let new_id = format!("{}u{:x}", src.id, self.counter.fetch_add(1, Ordering::SeqCst));
         let out_dir = self.cfg.data_dir.join("assets").join(&new_id);
         let out = out_dir.join("image_upscaled.png");
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
@@ -461,6 +650,7 @@ impl Core {
             image_path: out.to_string_lossy().into_owned(),
             thumb_path: thumb.to_string_lossy().into_owned(),
             pbr: Default::default(),
+            mesh: Default::default(),
             parent_id: Some(src.id.clone()),
             ..src
         };
@@ -506,7 +696,8 @@ impl Core {
         let dir = Path::new(&asset.image_path).parent().unwrap().to_path_buf();
 
         let rgb = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
-        let cut = crate::postprocess::remove_background(&rgb, req.alpha_tolerance.unwrap_or(40.0), true);
+        let mut cut = crate::postprocess::remove_background(&rgb, req.alpha_tolerance.unwrap_or(40.0), true);
+        crate::postprocess::clean_alpha(&mut cut, 2);
         let fg = cut.pixels().filter(|p| p.0[3] > 8).count() as f32 / (cut.width() * cut.height()) as f32;
         if !(0.02..=0.9).contains(&fg) {
             return Err(format!("nie udało się wyciąć obiektu (obiekt zajmuje {:.0}% obrazu); tło musi być jednolite, spróbuj innego seeda lub alpha_tolerance", fg * 100.0));
@@ -576,14 +767,20 @@ impl Core {
         };
         let lname = model.name.to_lowercase();
         let distilled = ["schnell", "turbo", "lightning", "lcm", "hyper"].iter().any(|k| lname.contains(k));
-        let side = if mode == "draft" { 512 } else { 1024 };
+        let sd15 = ["sd15", "sd-1", "v1-5", "sd1.5", "sd_1"].iter().any(|k| lname.contains(k));
+        let side = match (mode, sd15) {
+            ("draft", _) => 512,
+            ("final", true) => 768, // SD 1.5 powyżej ~768 px zaczyna powielać obiekty
+            _ => 1024,
+        };
         let (w, h) = (req.width.unwrap_or(side), req.height.unwrap_or(side));
         if w % 8 != 0 || h % 8 != 0 || !(64..=4096).contains(&w) || !(64..=4096).contains(&h) {
             return Err("width/height muszą być wielokrotnością 8 w zakresie 64..4096".into());
         }
         if let Some(k) = req.hires_scale {
-            if !(1.0 < k && k <= 4.0) || ((w as f32 * k) as u32).max((h as f32 * k) as u32) > 4096 {
-                return Err("hires_scale: liczba > 1 i <= 4, wynik nie większy niż 4096 px".into());
+            let (hw_, hh_) = ((w as f32 * k).round() as u32, (h as f32 * k).round() as u32);
+            if !(1.0 < k && k <= 4.0) || hw_.max(hh_) > 4096 || hw_ % 8 != 0 || hh_ % 8 != 0 {
+                return Err("hires_scale: liczba > 1 i <= 4; wynik musi być wielokrotnością 8 i nie większy niż 4096 px".into());
             }
         }
         let steps = req.steps.unwrap_or(match (distilled, mode) {
@@ -615,9 +812,11 @@ impl Core {
             }
         }
 
-        let seed = req.seed.unwrap_or_else(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as i64 % 2_000_000_000
-        });
+        let seed = match req.seed {
+            Some(s) if s >= 0 => s,
+            // brak lub ujemny seed: losujemy sami, żeby w manifeście został powtarzalny seed (sd losowałby po cichu)
+            _ => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as i64 % 2_000_000_000,
+        };
 
         let (mut init_image, mut strength) = (None, 0.75f32);
         let mut control: Option<(String, String, f32, Option<String>)> = None;
@@ -636,6 +835,9 @@ impl Core {
                     warnings.push("IP-Adapter nie jest wspierany przez sd.cpp: tryb 'style' wykonano jako img2img o niskiej sile".into());
                 }
                 "canny" | "depth" | "structure" => {
+                    if model.path.to_lowercase().ends_with(".gguf") {
+                        return Err("ControlNet działa tylko z checkpointami SD 1.5/SDXL (.safetensors), nie z FLUX; podaj parametr model".into());
+                    }
                     let want = if r.mode == "structure" { "" } else { r.mode.as_str() };
                     let cn = models.iter().find(|m| m.kind == "controlnet" && m.name.to_lowercase().contains(want)).ok_or_else(|| {
                         format!("brak modelu ControlNet '{want}' w {}\\controlnet", self.cfg.models_dir.display())
@@ -723,5 +925,57 @@ impl Core {
             )
         });
         Ok(GenReply { asset, it_per_s, secs, warnings, next_step })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("truchan-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn asset(id: &str) -> Asset {
+        Asset {
+            id: id.into(), created: 1, prompt: "p".into(), negative: String::new(), style: None, mode: "draft".into(), model: "m".into(),
+            seed: 1, width: 8, height: 8, steps: 1, cfg: 1.0, image_path: String::new(), thumb_path: String::new(),
+            pbr: Default::default(), mesh: Default::default(), tags: vec![], parent_id: None, refs: vec![],
+        }
+    }
+
+    #[test]
+    fn two_processes_do_not_lose_assets() {
+        let dir = tmp("concurrent");
+        let cfg = Config::default_for(&dir);
+        let (a, b) = (std::sync::Arc::new(Core::new(cfg.clone())), std::sync::Arc::new(Core::new(cfg)));
+        let hs: Vec<_> = (0..8)
+            .map(|t| {
+                let c = if t % 2 == 0 { a.clone() } else { b.clone() };
+                std::thread::spawn(move || (0..10).for_each(|i| c.add_asset(asset(&format!("t{t}-{i}"))).unwrap()))
+            })
+            .collect();
+        hs.into_iter().for_each(|h| h.join().unwrap());
+        assert_eq!(a.assets().len(), 80);
+        assert_eq!(b.assets().len(), 80, "drugi proces widzi zapisy pierwszego");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_manifest_is_backed_up_not_silently_erased() {
+        let home = tmp("corrupt");
+        let cfg = Config::default_for(&home);
+        let dir = cfg.data_dir.clone();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("manifest.json"), "{ to nie jest json").unwrap();
+        let c = Core::new(cfg);
+        assert!(c.assets().is_empty());
+        let backups = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with("manifest.json.corrupt")).count();
+        assert_eq!(backups, 1, "uszkodzony plik trafia do kopii");
+        c.add_asset(asset("x")).unwrap();
+        assert_eq!(c.assets().len(), 1);
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

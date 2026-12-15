@@ -33,7 +33,13 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
 }
 
 pub fn run_all(core: &Core) -> Vec<TestResult> {
-    vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core)]
+    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core)];
+    // Testy nie zostawiają śladów w bibliotece użytkownika.
+    for a in core.assets().into_iter().filter(|a| a.tags.iter().any(|t| t.starts_with("selftest"))) {
+        let _ = core.delete_asset(&a.id);
+    }
+    let _ = std::fs::remove_dir_all(core.cfg.data_dir.join("selftest3d"));
+    res
 }
 
 fn hardware_ipc(core: &Core) -> TestResult {
@@ -42,7 +48,7 @@ fn hardware_ipc(core: &Core) -> TestResult {
         return r(n, Status::Fail, format!("brak {}", core.cfg.worker_exe.display()));
     }
     let hw = &core.hw;
-    let info = format!("{:?} {}MB cc={:?} wątki={} RAM={}MB profil={:?}", hw.gpu_name, hw.vram_mb, hw.compute_capability, hw.cpu_threads, hw.ram_mb, hw.profile);
+    let info = format!("{} {}MB cc={} wątki={} RAM={}MB profil={:?}", hw.gpu_name.as_deref().unwrap_or("brak NVIDIA"), hw.vram_mb, hw.compute_capability.as_deref().unwrap_or("-"), hw.cpu_threads, hw.ram_mb, hw.profile);
     if !matches!(core.call_worker(Job::Ping, Duration::from_secs(10)), Outcome::Pong) {
         return r(n, Status::Fail, "worker nie odpowiada na Ping");
     }
