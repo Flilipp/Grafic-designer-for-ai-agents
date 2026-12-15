@@ -63,6 +63,9 @@ fn gen(g: GenJob) -> Outcome {
     if let Some(d) = &g.lora_dir {
         cmd.args(["--lora-model-dir", d]);
     }
+    if let Some(k) = g.hires_scale {
+        cmd.args(["--hires", "--hires-scale", &k.to_string(), "--hires-denoising-strength", &g.hires_strength.to_string()]);
+    }
     if g.tileable {
         cmd.arg("--circular");
     }

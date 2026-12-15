@@ -145,6 +145,10 @@ pub struct GenRequest {
     pub parent_id: Option<String>,
     /// natywnie kafelkowalny wynik (--circular); domyślnie włączone dla stylu `texture`
     pub tileable: Option<bool>,
+    /// 1.0 < k <= 4: po wygenerowaniu w width x height dopracowuje obraz w k razy większej rozdzielczości (--hires)
+    pub hires_scale: Option<f32>,
+    /// 0..1: im niżej, tym wierniejsze szkicowi (domyślnie 0.4)
+    pub hires_strength: Option<f32>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -471,6 +475,11 @@ impl Core {
         if w % 8 != 0 || h % 8 != 0 || !(64..=4096).contains(&w) || !(64..=4096).contains(&h) {
             return Err("width/height muszą być wielokrotnością 8 w zakresie 64..4096".into());
         }
+        if let Some(k) = req.hires_scale {
+            if !(1.0 < k && k <= 4.0) || ((w as f32 * k) as u32).max((h as f32 * k) as u32) > 4096 {
+                return Err("hires_scale: liczba > 1 i <= 4, wynik nie większy niż 4096 px".into());
+            }
+        }
         let steps = req.steps.unwrap_or(match (distilled, mode) {
             (true, _) => 4,
             (false, "draft") => 12,
@@ -563,6 +572,8 @@ impl Core {
             control_image: control.as_ref().map(|c| c.1.clone()),
             control_strength: control.as_ref().map_or(0.0, |c| c.2),
             control_type: control.as_ref().and_then(|c| c.3.clone()),
+            hires_scale: req.hires_scale,
+            hires_strength: req.hires_strength.unwrap_or(0.4).clamp(0.05, 1.0),
             tileable: req.tileable.unwrap_or_else(|| req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture"))),
             ..Default::default()
         });
@@ -586,8 +597,8 @@ impl Core {
             mode: mode.into(),
             model: model.name.clone(),
             seed,
-            width: w,
-            height: h,
+            width: img.width(),
+            height: img.height(),
             steps,
             cfg,
             image_path: image_path.to_string_lossy().into_owned(),
@@ -600,7 +611,7 @@ impl Core {
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         let next_step = (requested == "auto").then(|| {
             format!(
-                "To szkic. Jeśli pasuje, wywołaj generate_asset z mode=final, tym samym promptem i seed={seed} (parent_id={}). Jeśli nie, zmień prompt lub seed.",
+                "To szkic. Jeśli pasuje: (a) upscale_asset id={0} (ESRGAN 4x, ta sama kompozycja), albo (b) generate_asset z tym samym promptem i seed={seed}, mode=final, width/height jak szkic i hires_scale=2 (dopracowanie w 2x większej rozdzielczości z zachowaniem kompozycji; parent_id={0}). Samo mode=final z innym rozmiarem zmieni kompozycję. Jeśli szkic nie pasuje, zmień prompt lub seed.",
                 asset.id
             )
         });

@@ -36,7 +36,7 @@ stdio (np. Claude Code):
 HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nasłuch tylko na 127.0.0.1. Tryb bez GUI: `truchan.exe --mcp-http`.
 
 Narzędzia: `generate_asset`, `search_existing_assets`, `get_system_capabilities`, `list_models`.
-`generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
+`generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku. Zatwierdzony szkic powiększasz bez zmiany kompozycji: `upscale_asset` (ESRGAN 4x) albo `generate_asset` z tym samym promptem i seedem, `mode=final`, rozmiarem szkicu i `hires_scale=2` (siła dopracowania `hires_strength`, domyślnie 0.4). Sam `mode=final` w innym rozmiarze daje inną scenę; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
 ## Stan i ograniczenia
 - Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.

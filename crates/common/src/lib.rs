@@ -27,6 +27,9 @@ pub struct GenJob {
     pub control_type: Option<String>,
     /// --circular: natywnie kafelkowalny wynik
     pub tileable: bool,
+    /// --hires: drugi przebieg w większej rozdzielczości (zachowuje kompozycję szkicu)
+    pub hires_scale: Option<f32>,
+    pub hires_strength: f32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

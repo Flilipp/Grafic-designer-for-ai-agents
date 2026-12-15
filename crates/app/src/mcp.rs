@@ -17,7 +17,7 @@ pub fn tools() -> Value {
          "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},
          "model":{"type":"string","description":"nazwa z list_models"},"references":refs,
          "tags":{"type":"array","items":{"type":"string"}},"parent_id":{"type":"string"},
-         "tileable":{"type":"boolean","description":"natywnie bezszwowy wynik (--circular); domyślnie true dla style=texture"}},
+         "hires_scale":{"type":"number","description":"1<k<=4: dopracowanie w k razy większej rozdzielczości z zachowaniem kompozycji (szkic -> final)"},"hires_strength":{"type":"number","description":"0.05..1, domyślnie 0.4; niżej = wierniej szkicowi"},"tileable":{"type":"boolean","description":"natywnie bezszwowy wynik (--circular); domyślnie true dla style=texture"}},
          "required":["prompt"]}},
       {"name":"search_existing_assets","description":"Szuka już wygenerowanych grafik w lokalnym manifeście (prompt, tagi, styl). Używaj przed generowaniem, żeby nie duplikować pracy.",
        "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"tag":{"type":"string"},"style":{"type":"string"},"limit":{"type":"integer","default":20}}}},
