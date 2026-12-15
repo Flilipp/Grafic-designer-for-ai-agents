@@ -845,12 +845,24 @@ impl Core {
             None => checkpoints
                 .first()
                 .copied()
-                .ok_or_else(|| format!("brak modeli w {}\\checkpoints (patrz README)", self.cfg.models_dir.display()))?,
+                .ok_or_else(|| {
+                    format!(
+                        "brak modeli w {} (patrz README). Aplikacja bierze pliki z katalogu domowego {}: uruchom dist\\truchan.exe albo ustaw zmienną TRUCHAN_HOME",
+                        self.cfg.models_dir.join("checkpoints").display(),
+                        self.cfg.models_dir.parent().unwrap_or(&self.cfg.models_dir).display()
+                    )
+                })?,
         };
         let sd_exe = self
             .hw
             .sd_exe(&self.cfg.bin_dir)
-            .ok_or_else(|| format!("brak sd.exe w {} (uruchom fetch-binaries.ps1)", self.cfg.bin_dir.display()))?;
+            .ok_or_else(|| {
+                format!(
+                    "brak sd.exe w {} (uruchom fetch-binaries.ps1; katalog domowy aplikacji: {})",
+                    self.cfg.bin_dir.display(),
+                    self.cfg.bin_dir.parent().unwrap_or(&self.cfg.bin_dir).display()
+                )
+            })?;
 
         let requested = req.mode.as_deref().unwrap_or("auto");
         let mode = match requested {

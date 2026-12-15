@@ -15,6 +15,7 @@ powershell -ExecutionPolicy Bypass -File fetch-binaries.ps1   # pobiera sd.cpp d
 dist\truchan.exe            # GUI (+ MCP HTTP w tle, port z config.json, domyślnie 8765)
 dist\truchan.exe --run-tests
 ```
+Modele, binarki `sd`, dane i środowisko 3D leżą w **katalogu domowym** aplikacji. Wybór: zmienna `TRUCHAN_HOME`; w przeciwnym razie folder z exe, gdy są w nim `models` albo `config.json`; w przeciwnym razie `dist\` obok `target\`. Dzięki temu działa też uruchomienie prosto z `target\release\truchan.exe` po `cargo build`. Przy błędzie „brak modeli w ...” sprawdź, jaki katalog domowy podaje komunikat. Worker (`truchan-worker.exe`) jest zawsze brany z tego samego folderu co uruchomiony exe. Zamknij aplikację przed ponownym `cargo build` lub `build.ps1`: Windows nie pozwala nadpisać działającego pliku exe.
 
 ## Modele
 Wrzuć pliki do `dist\models\`:
