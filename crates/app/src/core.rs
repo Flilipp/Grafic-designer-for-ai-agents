@@ -265,7 +265,7 @@ pub struct Model3dRequest {
     pub model: Option<String>,
     /// docelowa liczba trójkątów (domyślnie 20000, 0 = bez redukcji)
     pub faces: Option<u32>,
-    /// rozdzielczość marching cubes 64..512 (domyślnie 256)
+    /// rozdzielczość marching cubes 64..512 (domyślnie 384)
     pub resolution: Option<u32>,
     /// rozdzielczość tekstury 256..4096 (domyślnie 1024); 0 = kolory wierzchołków zamiast tekstury
     pub texture_res: Option<u32>,
@@ -279,6 +279,8 @@ pub struct Model3dReply {
     pub asset: Asset,
     pub stats: Value,
     pub secs: f32,
+    /// PNG z czterema widokami modelu (do wglądu bez otwierania GLB)
+    pub preview: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -818,7 +820,7 @@ impl Core {
             hf_home: hf.to_string_lossy().into_owned(),
             input: cutout.to_string_lossy().into_owned(),
             out_dir: out_dir.to_string_lossy().into_owned(),
-            mc_resolution: req.resolution.unwrap_or(256).clamp(64, 512),
+            mc_resolution: req.resolution.unwrap_or(384).clamp(64, 512),
             faces: req.faces.unwrap_or(20000),
             texture_res: match req.texture_res.unwrap_or(1024) { 0 => 0, n => n.clamp(256, 4096) },
             timeout_secs: 900,
@@ -837,7 +839,20 @@ impl Core {
                 a.mesh.insert("texture".into(), out_dir.join("texture.png").to_string_lossy().into_owned());
             }
         })?;
-        Ok(Model3dReply { asset, stats, secs })
+        // Arkusz z czterema widokami: agent AI (MCP) widzi wynik bez otwierania pliku; błąd renderu nie psuje generacji
+        let preview = crate::preview::load_glb(&glb.to_string_lossy())
+            .map(|m| crate::preview::contact_sheet(&m, 320, false))
+            .ok()
+            .and_then(|sheet| {
+                let p = out_dir.join("preview.png");
+                sheet.save(&p).ok().map(|_| p.to_string_lossy().into_owned())
+            });
+        if let Some(p) = &preview {
+            asset = self.update_asset(&asset.id, |a| {
+                a.mesh.insert("preview".into(), p.clone());
+            })?;
+        }
+        Ok(Model3dReply { asset, stats, secs, preview })
     }
 
     pub fn generate(&self, req: GenRequest) -> Result<GenReply, String> {

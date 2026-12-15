@@ -274,7 +274,24 @@ fn model3d(core: &Core) -> TestResult {
             let glb = std::path::Path::new(&out_dir).join("model.glb");
             let faces = serde_json::from_str::<serde_json::Value>(&stats).ok().and_then(|v| v["faces"].as_u64()).unwrap_or(0);
             let tex = std::path::Path::new(&out_dir).join("texture.png").is_file();
-            if glb.is_file() && tex && faces > 100 { r(n, Status::Pass, format!("{faces} trójkątów, {secs:.0}s, {stats}")) } else { r(n, Status::Fail, format!("pusty wynik: {stats}")) }
+            if !(glb.is_file() && tex && faces > 100) {
+                return r(n, Status::Fail, format!("pusty wynik: {stats}"));
+            }
+            // GLB bez normalnych wyglądałby w Blenderze i silnikach jak zbiór fasetek: pilnujemy tego, a przy okazji podglądu
+            match crate::preview::load_glb(&glb.to_string_lossy()) {
+                Err(e) => r(n, Status::Fail, format!("podgląd nie wczytał GLB: {e}")),
+                Ok(m) if !m.has_normals() => r(n, Status::Fail, "GLB nie zawiera normalnych (cieniowanie płaskie w silnikach)"),
+                Ok(m) => {
+                    let sheet = crate::preview::contact_sheet(&m, 64, false);
+                    let bg = *sheet.get_pixel(0, 0);
+                    let drawn = sheet.pixels().filter(|p| **p != bg).count() as f32 / (sheet.width() * sheet.height()) as f32;
+                    if drawn < 0.02 {
+                        r(n, Status::Fail, format!("podgląd jest pusty (zamalowane {:.1}% pikseli)", drawn * 100.0))
+                    } else {
+                        r(n, Status::Pass, format!("{faces} trójkątów, {secs:.0}s, normalne w pliku, podgląd rysuje {:.0}% kadru; {stats}", drawn * 100.0))
+                    }
+                }
+            }
         }
         Outcome::Error { kind, message } => r(n, Status::Fail, format!("[{kind}] {message}")),
         _ => r(n, Status::Fail, "nieoczekiwana odpowiedź workera"),

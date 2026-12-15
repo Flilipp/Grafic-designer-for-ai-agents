@@ -32,7 +32,23 @@ impl Cache {
     }
 }
 
+/// Interaktywny podgląd modelu 3D (renderer programowy, bez GPU): przeciąganie = obrót, kółko = zoom.
+struct Viewer {
+    title: String,
+    mesh: crate::preview::Mesh,
+    view: crate::preview::View,
+    tex: Option<egui::TextureHandle>,
+    dirty: bool,
+    /// po zatrzymaniu ruchu rysujemy jeszcze raz w pełnej jakości (supersampling)
+    refine: bool,
+    auto: bool,
+    info: String,
+}
+
 pub struct GuiApp {
+    viewer: Option<Viewer>,
+    /// (ścieżka GLB, tytuł) do otwarcia w następnej klatce
+    pending_view: Option<(String, String)>,
     cache: Cache,
     core: Arc<Core>,
     tab: Tab,
@@ -51,7 +67,7 @@ pub struct GuiApp {
     status: String,
     last: Option<GenReply>,
     rx: Option<mpsc::Receiver<Result<GenReply, String>>>,
-    job_rx: Option<mpsc::Receiver<String>>,
+    job_rx: Option<mpsc::Receiver<(String, Option<String>)>>,
     tests: Arc<Mutex<Vec<TestResult>>>,
     tests_running: Arc<AtomicBool>,
     preset: crate::core::StylePreset,
@@ -65,6 +81,8 @@ fn uri(p: &str) -> String {
 impl GuiApp {
     pub fn new(core: Arc<Core>) -> Self {
         GuiApp {
+            viewer: None,
+            pending_view: std::env::var("TRUCHAN_VIEW").ok().map(|p| (p, "z linii poleceń".to_string())),
             cache: Cache::load(&core),
             core,
             tab: match std::env::var("TRUCHAN_TAB").as_deref() {
@@ -234,13 +252,18 @@ impl GuiApp {
                         let (tx, rx) = mpsc::channel();
                         let (core, ctx2, id) = (self.core.clone(), ctx.clone(), id.clone());
                         std::thread::spawn(move || {
-                            let r = if ops == ["model3d"] {
-                                core.generate_model_3d(crate::core::Model3dRequest { asset_id: Some(id.clone()), ..Default::default() }).map(|r| r.asset.mesh.get("glb").cloned().unwrap_or_default())
-                            } else if ops.is_empty() { core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) };
-                            let _ = tx.send(match r {
-                                Ok(f) => format!("Zapisano: {f}"),
-                                Err(e) => format!("Błąd: {e}"),
-                            });
+                            // (komunikat, ścieżka GLB do otwarcia w podglądzie)
+                            let r: Result<(String, Option<String>), String> = if ops == ["model3d"] {
+                                core.generate_model_3d(crate::core::Model3dRequest { asset_id: Some(id.clone()), ..Default::default() }).map(|r| {
+                                    let g = r.asset.mesh.get("glb").cloned().unwrap_or_default();
+                                    (format!("Zapisano: {g}"), Some(g))
+                                })
+                            } else if ops.is_empty() {
+                                core.upscale(&id, None, 1).map(|r| (format!("Zapisano: {}", r.asset.image_path), None))
+                            } else {
+                                core.process(&id, &ops, 30.0).map(|r| (format!("Zapisano: {}", r.1.join(", ")), None))
+                            };
+                            let _ = tx.send(r.unwrap_or_else(|e| (format!("Błąd: {e}"), None)));
                             ctx2.request_repaint();
                         });
                         self.job_rx = Some(rx);
@@ -270,6 +293,11 @@ impl GuiApp {
                         };
                         ui.label(format!("{} {}x{}{badge}", a.mode, a.width, a.height));
                         ui.label(a.prompt.chars().take(26).collect::<String>());
+                        if let Some(g) = a.mesh.get("glb") {
+                            if ui.button("Podgląd 3D").clicked() {
+                                self.pending_view = Some((g.clone(), a.prompt.chars().take(30).collect()));
+                            }
+                        }
                     });
                     if (i + 1) % cols == 0 {
                         ui.end_row();
@@ -367,10 +395,17 @@ impl eframe::App for GuiApp {
             }
         }
         if let Some(rx) = &self.job_rx {
-            if let Ok(msg) = rx.try_recv() {
+            if let Ok((msg, glb)) = rx.try_recv() {
                 self.status = msg;
                 self.job_rx = None;
+                // świeżo wygenerowany model od razu otwiera się w podglądzie
+                if let Some(g) = glb.filter(|g| !g.is_empty()) {
+                    self.pending_view = Some((g, "nowy model".into()));
+                }
             }
+        }
+        if let Some((glb, title)) = self.pending_view.take() {
+            self.open_viewer(&glb, title);
         }
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -386,5 +421,82 @@ impl eframe::App for GuiApp {
             Tab::Diagnostics => self.diagnostics_tab(ui),
             Tab::Settings => self.settings_tab(ui),
         });
+        self.viewer_window(ctx);
+    }
+}
+
+impl GuiApp {
+    fn open_viewer(&mut self, glb: &str, title: String) {
+        match crate::preview::load_glb(glb) {
+            Ok(mesh) => {
+                let tex = mesh.texture_size().map_or("brak (kolory wierzchołków)".to_string(), |(w, h)| format!("{w}x{h}"));
+                let normals = if mesh.has_normals() { "tak" } else { "NIE: silniki pokażą cieniowanie płaskie (fasetki)" };
+                let info = format!("{} trójkątów | tekstura: {tex} | normalne w pliku: {normals}", mesh.triangles());
+                self.viewer = Some(Viewer { title, mesh, view: Default::default(), tex: None, dirty: true, refine: false, auto: false, info });
+            }
+            Err(e) => self.status = format!("Podgląd 3D: {e}"),
+        }
+    }
+
+    fn viewer_window(&mut self, ctx: &egui::Context) {
+        const SIZE: u32 = 512;
+        let Some(v) = self.viewer.as_mut() else { return };
+        let mut open = true;
+        egui::Window::new(format!("Podgląd 3D: {}", v.title)).id(egui::Id::new("viewer3d")).open(&mut open).default_size([560.0, 650.0]).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut v.auto, "obracaj");
+                if ui.checkbox(&mut v.view.clay, "glina (sama geometria)").changed() {
+                    v.dirty = true;
+                }
+                if ui.button("reset widoku").clicked() {
+                    v.view = crate::preview::View { clay: v.view.clay, ..Default::default() };
+                    v.dirty = true;
+                }
+            });
+            ui.label(&v.info);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(SIZE as f32, SIZE as f32), egui::Sense::click_and_drag());
+            let mut moving = v.auto;
+            if resp.dragged() {
+                let d = resp.drag_delta();
+                v.view.yaw += d.x * 0.01;
+                v.view.pitch = (v.view.pitch + d.y * 0.01).clamp(-1.5, 1.5);
+                moving = true;
+            }
+            if resp.hovered() {
+                let scroll = ui.input(|i| i.smooth_scroll_delta.y);
+                if scroll != 0.0 {
+                    v.view.zoom = (v.view.zoom * (1.0 + scroll * 0.002)).clamp(0.3, 6.0);
+                    moving = true;
+                }
+            }
+            if v.auto {
+                v.view.yaw += ui.input(|i| i.unstable_dt) * 0.6;
+                ctx.request_repaint();
+            }
+            if moving {
+                v.dirty = true;
+            }
+            // w ruchu rysujemy szybko (bez supersamplingu), po zatrzymaniu raz w pełnej jakości
+            if v.dirty || (v.refine && !moving) {
+                let img = crate::preview::render(&v.mesh, &v.view, SIZE, if moving { 1 } else { 2 }, [30, 32, 38]);
+                let ci = egui::ColorImage::from_rgba_unmultiplied([SIZE as usize, SIZE as usize], img.as_raw());
+                match &mut v.tex {
+                    Some(t) => t.set(ci, egui::TextureOptions::LINEAR),
+                    None => v.tex = Some(ctx.load_texture("viewer3d", ci, egui::TextureOptions::LINEAR)),
+                }
+                v.refine = moving;
+                v.dirty = false;
+                if moving {
+                    ctx.request_repaint();
+                }
+            }
+            if let Some(t) = &v.tex {
+                ui.painter().image(t.id(), rect, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+            }
+            ui.label("Przeciągnij myszą, żeby obracać; kółko myszy = zoom.");
+        });
+        if !open {
+            self.viewer = None;
+        }
     }
 }

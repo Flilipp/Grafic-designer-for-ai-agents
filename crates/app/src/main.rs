@@ -4,6 +4,7 @@ mod gui;
 mod hw;
 mod mcp;
 mod postprocess;
+mod preview;
 mod selftest;
 
 use std::sync::Arc;
@@ -17,6 +18,20 @@ extern "system" {
 
 fn main() -> anyhow::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // `truchan.exe --preview model.glb arkusz.png [--clay]`: render modelu 3D bez GUI i bez GPU (arkusz z czterema widokami)
+    if let Some(i) = args.iter().position(|a| a == "--preview") {
+        let (Some(glb), Some(out)) = (args.get(i + 1), args.get(i + 2)) else {
+            anyhow::bail!("użycie: truchan.exe --preview model.glb arkusz.png");
+        };
+        let mesh = preview::load_glb(glb).map_err(|e| anyhow::anyhow!(e))?;
+        let t = std::time::Instant::now();
+        let sheet = preview::contact_sheet(&mesh, 384, args.iter().any(|a| a == "--clay"));
+        sheet.save(out)?;
+        println!("{} trójkątów, normalne w pliku: {}, tekstura {:?}, render 4 widoków {:.0} ms -> {out}", mesh.triangles(), mesh.has_normals(), mesh.texture_size(), t.elapsed().as_secs_f32() * 1000.0);
+        return Ok(());
+    }
+
     let core = Arc::new(core::Core::new(config::Config::load()));
 
     if args.iter().any(|a| a == "--run-tests") {

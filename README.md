@@ -50,7 +50,23 @@ Generowanie idzie przez działający `sd-server` zamiast uruchamiania `sd-cli` p
 ## Modele 3D
 `generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
 Środowisko instaluje `setup-3d.ps1` (venv z PyTorch CUDA 12.8, klon TripoSR, wagi; około 6 GB, bez admina). Wersja `transformers` jest przypięta do 4.46.3, bo nowsze zmieniają nazwy warstw ViT i wagi się nie ładują.
-Siatka ma oś Y w górę (jak glTF). Tekstura: UV z `xatlas`, kolor odpytywany z pola TripoSR; atlas jest nieco poszarpany, bo siatka z marching cubes jest chropowata. Ograniczenia: siatka nie jest szczelna; tył obiektu model domyślnie "dopowiada"; cień pod obiektem potrafi dać artefakt (obiekt musi dać się wyciąć z jednolitego tła).
+Siatka ma oś Y w górę (jak glTF). Tekstura: UV z `xatlas`, kolor odpytywany z pola TripoSR w najbliższych punktach **surowej** powierzchni (kolor jest wiarygodny tylko tam; po wygładzeniu siatki dawał ciemne plamy).
+
+### Jakość siatki
+Surowy wynik TripoSR (marching cubes na zaszumionym polu gęstości) jest zmięty, więc przed zapisem siatka jest oczyszczana:
+- rozdzielczość marching cubes 384 (parametr `resolution`), rozmycie gaussowskie pola gęstości (σ = 1,5 voxela), domknięcie morfologiczne pola (zamyka wąskie szczeliny, np. między pokrywą a korpusem) i wygładzanie Taubina (15 iteracji, nie kurczy bryły), dopiero potem redukcja do `faces` trójkątów;
+- **GLB i OBJ zawierają gładkie normalne** (liczone na siatce scalonej po pozycji, więc bez pęknięć na szwach UV). Bez nich Blender i silniki gier cieniują płasko, per trójkąt, i nawet dobra siatka wygląda jak zbiór fasetek. Wcześniejsze eksporty miały ten błąd;
+- oderwane fragmenty znikają, a siatka jest zorientowana Y w górę.
+Parametry skryptu `tools/tripo_run.py` (`--smooth-sigma`, `--taubin`, `--close-radius`, `--open-radius`) można zmienić; czas generowania to około 20-25 s.
+
+### Podgląd modelu 3D
+- **GUI:** w Bibliotece przycisk „Podgląd 3D” przy zasobie z siatką (po wygenerowaniu modelu okno otwiera się samo). Przeciąganie myszą obraca, kółko robi zoom, „obracaj” włącza obrót automatyczny, „glina (sama geometria)” pokazuje szary model bez tekstury, tak jak tryb solid w Blenderze. U góry okna jest informacja, czy plik ma normalne.
+- **MCP:** odpowiedź `generate_model_3d` zawiera obraz z czterema widokami modelu (plik `preview.png` obok GLB), więc agent widzi wynik bez otwierania pliku.
+- **Linia poleceń:** `truchan.exe --preview model.glb arkusz.png [--clay]` renderuje arkusz z czterema widokami bez GUI.
+- Podgląd to renderer programowy (CPU, bez GPU): wczytuje GLB (tekstura bazowa, kolory wierzchołków, normalne), z buforem głębi i antyaliasingiem, a gdy plik nie ma normalnych, cieniuje płasko, tak jak zrobi to silnik. To podgląd kontrolny, nie zamiennik silnika gry (nie ma PBR ani cieni).
+
+### Ograniczenia
+Model powstaje z jednego obrazu, więc tył obiektu jest „dopowiedziany”, a szczegóły (deski, nity) siedzą głównie w teksturze, nie w geometrii. Zdarza się szczelina albo lekko odchylona pokrywa, gdy linia pokrywy na obrazie wygląda jak szpara. Siatka potrafi nie być szczelna. Do gry zwykle wymaga to jeszcze retopologii i ewentualnie ręcznej poprawki.
 
 ## Klient MCP
 stdio (np. Claude Code):

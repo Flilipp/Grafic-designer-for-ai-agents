@@ -27,8 +27,8 @@ pub fn tools() -> Value {
        "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"operations":{"type":"array","items":{"type":"string","enum":["seamless","pbr","alpha"]}},"alpha_tolerance":{"type":"number","default":30}},"required":["id","operations"]}},
       {"name":"save_style_preset","description":"Zapisuje profil stylu projektu (słowa kluczowe, LoRA, opcjonalny obraz stylu), używany potem jako generate_asset.style.",
        "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"keywords":{"type":"string"},"negative":{"type":"string"},"loras":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"weight":{"type":"number"}},"required":["name","weight"]}},"reference_image":{"type":"string"}},"required":["name","keywords"]}},
-      {"name":"generate_model_3d","description":"Tworzy model 3D (GLB + OBJ z teksturą albo kolorami wierzchołków, TripoSR) z opisu tekstowego albo z istniejącego zasobu (asset_id). Obiekt musi dać się wyciąć z jednolitego tła; przy prompcie aplikacja sama generuje obraz na białym tle. Trwa od kilkudziesięciu sekund do kilku minut.",
-       "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"opis jednego obiektu, np. 'wooden treasure chest'"},"asset_id":{"type":"string"},"seed":{"type":"integer"},"model":{"type":"string"},"faces":{"type":"integer","description":"docelowa liczba trójkątów, domyślnie 20000, 0 = bez redukcji"},"resolution":{"type":"integer","description":"marching cubes 64..512, domyślnie 256"},"texture_res":{"type":"integer","description":"tekstura 256..4096, domyślnie 1024; 0 = kolory wierzchołków"},"alpha_tolerance":{"type":"number","default":40},"tags":{"type":"array","items":{"type":"string"}}}}},
+      {"name":"generate_model_3d","description":"Tworzy model 3D (GLB + OBJ z teksturą albo kolorami wierzchołków, gładkimi normalnymi i szczelną siatką, TripoSR); w odpowiedzi jest arkusz z czterema widokami modelu z opisu tekstowego albo z istniejącego zasobu (asset_id). Obiekt musi dać się wyciąć z jednolitego tła; przy prompcie aplikacja sama generuje obraz na białym tle. Trwa od kilkudziesięciu sekund do kilku minut.",
+       "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"opis jednego obiektu, np. 'wooden treasure chest'"},"asset_id":{"type":"string"},"seed":{"type":"integer"},"model":{"type":"string"},"faces":{"type":"integer","description":"docelowa liczba trójkątów, domyślnie 20000, 0 = bez redukcji"},"resolution":{"type":"integer","description":"marching cubes 64..512, domyślnie 384"},"texture_res":{"type":"integer","description":"tekstura 256..4096, domyślnie 1024; 0 = kolory wierzchołków"},"alpha_tolerance":{"type":"number","default":40},"tags":{"type":"array","items":{"type":"string"}}}}},
       {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
       {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
     ])
@@ -67,7 +67,15 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
         "generate_model_3d" => match serde_json::from_value::<crate::core::Model3dRequest>(args) {
             Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
             Ok(req) => match core.generate_model_3d(req) {
-                Ok(r) => text(&json!(r), false),
+                Ok(r) => {
+                    let mut out = text(&json!(r), false);
+                    // arkusz z czterema widokami: agent widzi model bez otwierania GLB
+                    if let Some(Ok(b)) = r.preview.as_ref().map(std::fs::read) {
+                        let data = base64::engine::general_purpose::STANDARD.encode(b);
+                        out["content"].as_array_mut().unwrap().push(json!({"type":"image","data":data,"mimeType":"image/png"}));
+                    }
+                    out
+                }
                 Err(e) => text(&json!({"error": e}), true),
             },
         },

@@ -14,15 +14,50 @@ sys.modules["rembg"] = types.ModuleType("rembg")
 _tm = types.ModuleType("torchmcubes")
 
 
-def _marching_cubes(vol, thresh):
-    from skimage import measure
-
-    # otwarcie morfologiczne pola (erozja + dylatacja o 1 voxel): znikają płetwy i drzazgi cieńsze niż ~3 voxele
+def _blur3d(vol, sigma):
+    """Rozmycie gaussowskie pola gęstości (osobno po osiach): usuwa szum, zanim marching cubes zamieni go w zmięty relief."""
     import torch.nn.functional as F
 
-    inside = (vol > thresh)[None, None].float()
-    opened = F.max_pool3d(-F.max_pool3d(-inside, 3, 1, 1), 3, 1, 1)
-    vol = torch.where((inside[0, 0] > 0) & (opened[0, 0] == 0), torch.full_like(vol, thresh - 1.0), vol)
+    r = max(1, int(round(sigma * 3)))
+    x = torch.arange(-r, r + 1, device=vol.device, dtype=vol.dtype)
+    k = torch.exp(-(x ** 2) / (2 * sigma ** 2))
+    k = k / k.sum()
+    v = vol[None, None]
+    v = F.conv3d(F.pad(v, (0, 0, 0, 0, r, r), mode="replicate"), k.view(1, 1, -1, 1, 1))
+    v = F.conv3d(F.pad(v, (0, 0, r, r, 0, 0), mode="replicate"), k.view(1, 1, 1, -1, 1))
+    v = F.conv3d(F.pad(v, (r, r, 0, 0, 0, 0), mode="replicate"), k.view(1, 1, 1, 1, -1))
+    return v[0, 0]
+
+
+def _marching_cubes(vol, thresh):
+    from skimage import measure
+    import torch.nn.functional as F
+
+    if SIGMA > 0:
+        vol = _blur3d(vol, SIGMA)
+    if CLOSE_R > 0:
+        # domknięcie morfologiczne (dylatacja + erozja) na już wygładzonym polu: zamyka wąskie szczeliny (np. między pokrywą
+        # a korpusem skrzyni), które TripoSR odczytuje z linii na obrazie. Dopełnione voxele dostają dodatnią gęstość tuż
+        # nad progiem (duża stała robiła grudki), a całość jest wygładzana jeszcze raz.
+        solid = (vol > thresh)[None, None].float()
+        closed = solid
+        for _ in range(CLOSE_R):
+            closed = F.max_pool3d(closed, 3, 1, 1)
+        for _ in range(CLOSE_R):
+            closed = -F.max_pool3d(-closed, 3, 1, 1)
+        added = (closed[0, 0] > 0) & (solid[0, 0] == 0)
+        vol = torch.where(added, torch.full_like(vol, thresh + 1.0), vol)
+        vol = _blur3d(vol, max(SIGMA * 0.7, 0.8))
+    if OPEN_R > 0:
+        # otwarcie morfologiczne (erozja + dylatacja): znikają płetwy cieńsze niż ~2r+1 voxeli. Uwaga: przy zbyt dużym r
+        # potrafi odciąć cienkie połączenia (np. pokrywę od korpusu), więc domyślnie wyłączone.
+        inside = (vol > thresh)[None, None].float()
+        opened = inside
+        for _ in range(OPEN_R):
+            opened = -F.max_pool3d(-opened, 3, 1, 1)
+        for _ in range(OPEN_R):
+            opened = F.max_pool3d(opened, 3, 1, 1)
+        vol = torch.where((inside[0, 0] > 0) & (opened[0, 0] == 0), torch.full_like(vol, thresh - 1.0), vol)
     v, f, _, _ = measure.marching_cubes(vol.cpu().numpy(), thresh)
     # torchmcubes zwraca współrzędne w odwróconej kolejności osi; MarchingCubeHelper odwraca je z powrotem
     return torch.from_numpy(v[:, ::-1].copy()).float(), torch.from_numpy(f.astype(np.int64))
@@ -35,11 +70,16 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--input", required=True, help="PNG RGBA")
 ap.add_argument("--out-dir", required=True)
 ap.add_argument("--repo", required=True, help="katalog z klonem TripoSR")
-ap.add_argument("--mc-resolution", type=int, default=256)
+ap.add_argument("--mc-resolution", type=int, default=384, help="siatka marching cubes: wyżej = więcej detalu i dłuższy czas")
+ap.add_argument("--smooth-sigma", type=float, default=1.5, help="rozmycie pola gęstości w voxelach (0 = wyłączone)")
+ap.add_argument("--taubin", type=int, default=15, help="iteracje wygładzania Taubina (bez kurczenia bryły; 0 = wyłączone)")
+ap.add_argument("--close-radius", type=int, default=3, help="domknięcie morfologiczne pola w voxelach: zamyka szczeliny (0 = wyłączone)")
+ap.add_argument("--open-radius", type=int, default=0, help="otwarcie morfologiczne pola w voxelach (0 = wyłączone)")
 ap.add_argument("--faces", type=int, default=0, help="docelowa liczba trójkątów (0 = bez redukcji)")
 ap.add_argument("--texture-res", type=int, default=0, help="rozdzielczość tekstury (0 = kolory wierzchołków)")
 ap.add_argument("--foreground-ratio", type=float, default=0.85)
 a = ap.parse_args()
+SIGMA, OPEN_R, CLOSE_R = a.smooth_sigma, a.open_radius, a.close_radius
 
 sys.path.insert(0, a.repo)
 from tsr.system import TSR  # noqa: E402
@@ -66,7 +106,7 @@ model.to(device)
 textured = a.texture_res > 0
 
 
-def bake_texture(mesh, model, scene_code, res):
+def bake_texture(mesh, model, scene_code, res, raw_verts=None):
     """UV przez xatlas, pozycje powierzchni rastrowane do atlasu (numpy), kolor z pola TripoSR odpytany na GPU."""
     import xatlas
     from scipy import ndimage
@@ -106,7 +146,15 @@ def bake_texture(mesh, model, scene_code, res):
         pos[y0:y1, x0:x1][ins] = p[ins]
         mask[y0:y1, x0:x1] |= ins
 
-    pts = torch.from_numpy(pos[mask])
+    pts = pos[mask]
+    if raw_verts is not None:
+        # Pole kolorów jest wiarygodne tylko przy oryginalnej powierzchni pola. Siatka jest wygładzona (przesunięta o ~1 voxel),
+        # więc kolor odpytujemy w najbliższym punkcie SUROWEJ powierzchni, inaczej wychodzą ciemne plamy.
+        from scipy.spatial import cKDTree
+
+        _, nn = cKDTree(raw_verts).query(pts)
+        pts = raw_verts[nn].astype(np.float32)
+    pts = torch.from_numpy(pts)
     cols = []
     with torch.no_grad():
         for k in range(0, len(pts), 262144):
@@ -120,9 +168,21 @@ def bake_texture(mesh, model, scene_code, res):
     return vmap, faces, uvs, (tex * 255).astype(np.uint8)
 
 
+raw_verts = None
 with torch.no_grad():
     codes = model([image], device=device)
+    if textured:
+        # surowa siatka (bez wygładzania i domykania) służy wyłącznie jako źródło pozycji do odpytania kolorów
+        SIGMA, OPEN_R, CLOSE_R = 0.0, 0, 0
+        raw_verts = np.asarray(model.extract_mesh(codes, False, resolution=a.mc_resolution)[0].vertices, dtype=np.float32)
+        SIGMA, OPEN_R, CLOSE_R = a.smooth_sigma, a.open_radius, a.close_radius
     mesh = model.extract_mesh(codes, not textured, resolution=a.mc_resolution)[0]
+
+# Wygładzanie Taubina na gęstej siatce (przed redukcją): usuwa chropowatość, a nie zmniejsza bryły jak zwykły Laplace
+if a.taubin > 0:
+    import trimesh.smoothing
+
+    trimesh.smoothing.filter_taubin(mesh, lamb=0.5, nu=-0.53, iterations=a.taubin)
 
 # oderwane fragmenty (artefakty marching cubes, np. resztki cienia) odpadają; zostają kawałki >= 5% największego
 dropped = 0
@@ -146,11 +206,16 @@ if a.faces and len(mesh.faces) > a.faces:
         _, idx = cKDTree(orig.vertices).query(mesh.vertices)  # kolory wierzchołków z najbliższych punktów oryginału
         mesh.visual.vertex_colors = orig.visual.vertex_colors[idx]
 
+# Gładkie normalne z siatki scalonej po pozycji (przed rozcięciem szwów UV). Bez nich Blender i silniki gier liczą normalne
+# płasko, per trójkąt, i nawet gładka siatka wygląda jak zbiór fasetek.
+normals_src = np.asarray(mesh.vertex_normals).copy()
+
 tex_img = None
 if textured:  # bake w układzie pola (przed obrotem do Y-up)
     import trimesh
 
-    vmap, faces, uvs, tex = bake_texture(mesh, model, codes[0], a.texture_res)
+    vmap, faces, uvs, tex = bake_texture(mesh, model, codes[0], a.texture_res, raw_verts)
+    normals_src = normals_src[vmap]
     tex_img = Image.fromarray(tex).transpose(Image.FLIP_TOP_BOTTOM)  # wiersz 0 = góra obrazu
     mesh = trimesh.Trimesh(
         vertices=mesh.vertices[vmap], faces=faces,
@@ -160,14 +225,17 @@ if textured:  # bake w układzie pola (przed obrotem do Y-up)
 # TripoSR zwraca Z jako górę; glTF/OBJ w silnikach gier oczekują Y w górę
 import trimesh  # noqa: E402
 
-mesh.apply_transform(trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0]))
+rot = trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
+mesh.apply_transform(rot)
 
-if mesh.volume < 0:  # odwrócone ściany po zmianie marching cubes
+flipped = mesh.volume < 0
+if flipped:  # odwrócone ściany po zmianie marching cubes
     mesh.invert()
+mesh.vertex_normals = (normals_src @ rot[:3, :3].T) * (-1.0 if flipped else 1.0)
 
 os.makedirs(a.out_dir, exist_ok=True)
-mesh.export(os.path.join(a.out_dir, "model.glb"))
-mesh.export(os.path.join(a.out_dir, "model.obj"))
+mesh.export(os.path.join(a.out_dir, "model.glb"), include_normals=True)
+mesh.export(os.path.join(a.out_dir, "model.obj"), include_normals=True)
 if tex_img is not None:
     tex_img.save(os.path.join(a.out_dir, "texture.png"))
 print("RESULT " + json.dumps({
@@ -179,5 +247,10 @@ print("RESULT " + json.dumps({
     "device": device,
     "components_dropped": dropped,
     "textured": textured,
+    "mc_resolution": a.mc_resolution,
+    "smooth_sigma": a.smooth_sigma,
+    "taubin": a.taubin,
+    "close_radius": a.close_radius,
+    "has_normals": True,
     "texture_res": a.texture_res,
 }))
