@@ -52,7 +52,8 @@ pub fn seamless(img: &RgbImage) -> RgbImage {
         let n = if horizontal { w } else { h } as f32;
         RgbImage::from_fn(w, h, |x, y| {
             let p = if horizontal { x } else { y } as f32;
-            let t = 1.0 - (2.0 * p / (n - 1.0) - 1.0).abs(); // 0 na krawędziach, 1 w środku
+            // mieszanie tylko w pasie 25% od każdej krawędzi (reszta to czysty oryginał: mniej "duchów")
+            let t = (p.min(n - 1.0 - p) / (0.25 * n)).min(1.0);
             let m = t * t * (3.0 - 2.0 * t); // smoothstep
             let (sx, sy) = if horizontal { ((x + w / 2) % w, y) } else { (x, (y + h / 2) % h) };
             let (a, b) = (img.get_pixel(x, y), img.get_pixel(sx, sy));

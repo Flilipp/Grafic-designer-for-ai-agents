@@ -25,6 +25,8 @@ pub struct GenJob {
     pub control_image: Option<String>,
     pub control_strength: f32,
     pub control_type: Option<String>,
+    /// --circular: natywnie kafelkowalny wynik
+    pub tileable: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]

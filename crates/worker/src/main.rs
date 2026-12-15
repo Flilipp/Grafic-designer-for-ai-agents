@@ -63,6 +63,9 @@ fn gen(g: GenJob) -> Outcome {
     if let Some(d) = &g.lora_dir {
         cmd.args(["--lora-model-dir", d]);
     }
+    if g.tileable {
+        cmd.arg("--circular");
+    }
     if let (Some(cn), Some(ci)) = (&g.control_net, &g.control_image) {
         cmd.args(["--control-net", cn, "--control-image", ci, "--control-strength", &g.control_strength.to_string()]);
         if let Some(t) = &g.control_type {

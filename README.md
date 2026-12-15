@@ -41,6 +41,7 @@ Narzędzia: `generate_asset`, `search_existing_assets`, `get_system_capabilities
 ## Stan i ograniczenia
 - Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.
 - ControlNet jest podpięty, ale nietestowany; obraz sterujący musi być gotową mapą krawędzi/głębi (sd-cli nie ma preprocessingu).
+- Tekstury: `style=texture` włącza `--circular` (natywnie bezszwowe, parametr `tileable`; 1024 px trwa ok. 2 min). `process_game_asset seamless` to awaryjne mieszanie krawędzi, które zostawia lekkie "duchy" na obrazach ze strukturą.
 - Alfa działa dla jednolitego tła (flood fill), nie dla złożonych scen.
 - IP-Adapter nie jest wspierany przez sd.cpp: tryb `style` to img2img o niskiej sile. Używany jest tylko pierwszy obraz referencyjny.
 - GUI zamyka konsolę przy starcie, więc przy dwukliku okno konsoli mignie.

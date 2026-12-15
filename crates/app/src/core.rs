@@ -143,6 +143,8 @@ pub struct GenRequest {
     pub references: Vec<RefImage>,
     pub tags: Vec<String>,
     pub parent_id: Option<String>,
+    /// natywnie kafelkowalny wynik (--circular); domyślnie włączone dla stylu `texture`
+    pub tileable: Option<bool>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -561,6 +563,7 @@ impl Core {
             control_image: control.as_ref().map(|c| c.1.clone()),
             control_strength: control.as_ref().map_or(0.0, |c| c.2),
             control_type: control.as_ref().and_then(|c| c.3.clone()),
+            tileable: req.tileable.unwrap_or_else(|| req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture"))),
             ..Default::default()
         });
         let (secs, it_per_s) = match self.call_worker(job, Duration::from_secs(960)) {
