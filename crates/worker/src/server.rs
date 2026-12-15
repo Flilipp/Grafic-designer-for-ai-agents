@@ -105,16 +105,202 @@ fn log_tail(log: &Path) -> String {
     lines.into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
+mod os {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        fn CloseHandle(h: *mut c_void) -> i32;
+        fn GetExitCodeProcess(h: *mut c_void, code: *mut u32) -> i32;
+        fn TerminateProcess(h: *mut c_void, code: u32) -> i32;
+        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
+        fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, buf: *mut u16, size: *mut u32) -> i32;
+    }
+
+    const QUERY_LIMITED: u32 = 0x1000;
+    const TERMINATE: u32 = 0x0001;
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+
+    pub fn is_alive(pid: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(QUERY_LIMITED, 0, pid);
+            if h.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(h, &mut code) != 0 && code == 259; // STILL_ACTIVE
+            CloseHandle(h);
+            ok
+        }
+    }
+
+    /// Nazwa pliku exe procesu (małymi literami); chroni przed zabiciem obcego procesu po ponownym użyciu PID.
+    pub fn image_name(pid: u32) -> Option<String> {
+        unsafe {
+            let h = OpenProcess(QUERY_LIMITED, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+            CloseHandle(h);
+            ok.then(|| String::from_utf16_lossy(&buf[..len as usize]).rsplit(['\\', '/']).next().unwrap_or("").to_lowercase())
+        }
+    }
+
+    /// Kończy proces i czeka, aż zniknie (zwalnia VRAM). `true` = proces nie żyje.
+    pub fn terminate_and_wait(pid: u32, wait_ms: u32) -> bool {
+        unsafe {
+            let h = OpenProcess(TERMINATE | SYNCHRONIZE | QUERY_LIMITED, 0, pid);
+            if h.is_null() {
+                return !is_alive(pid);
+            }
+            TerminateProcess(h, 1);
+            let done = WaitForSingleObject(h, wait_ms) == 0;
+            CloseHandle(h);
+            done
+        }
+    }
+}
+
+/// Blokada między procesami (plik z PID właściciela). Blokada po martwym procesie jest odbierana.
+struct TempLock(PathBuf);
+
+impl TempLock {
+    fn acquire(name: &str, timeout_secs: u64) -> Result<TempLock, String> {
+        let path = std::env::temp_dir().join(name);
+        let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+        loop {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    use std::io::Write;
+                    let _ = write!(f, "{}", std::process::id());
+                    return Ok(TempLock(path));
+                }
+                // Windows: "odmowa dostępu" tuż po usunięciu pliku przez inny proces też oznacza "spróbuj za chwilę"
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) => {
+                    let owner = std::fs::read_to_string(&path).ok().and_then(|t| t.trim().parse::<u32>().ok());
+                    if owner.is_some_and(|pid| !os::is_alive(pid)) {
+                        let _ = std::fs::remove_file(&path);
+                    } else if Instant::now() > deadline {
+                        return Err(format!("timeout: GPU przełącza inny proces (blokada {name})"));
+                    } else {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+    }
+}
+
+impl Drop for TempLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn active_dir() -> PathBuf {
+    std::env::temp_dir().join("truchan-sd-active")
+}
+
+/// Znacznik "ten proces ma teraz zlecenie na serwerze": inni nie przełączą modelu, dopóki istnieje.
+struct Active(PathBuf);
+
+impl Active {
+    fn begin() -> Active {
+        Active::begin_in(&active_dir())
+    }
+
+    fn begin_in(dir: &Path) -> Active {
+        let _ = std::fs::create_dir_all(dir);
+        let n = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = dir.join(format!("{}_{n}", std::process::id()));
+        let _ = std::fs::write(&path, b"");
+        Active(path)
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Czy jakiś INNY żywy proces ma zlecenie na serwerze. Znaczniki po martwych procesach są sprzątane.
+fn others_active() -> bool {
+    others_active_in(&active_dir())
+}
+
+fn others_active_in(dir: &Path) -> bool {
+    let me = std::process::id();
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    let mut busy = false;
+    for e in rd.flatten() {
+        let pid = e.file_name().to_string_lossy().split('_').next().and_then(|p| p.parse::<u32>().ok());
+        match pid {
+            Some(pid) if pid == me => {}
+            Some(pid) if os::is_alive(pid) => busy = true,
+            _ => {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    busy
+}
+
+fn wait_others_idle(timeout_secs: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    while others_active() {
+        if Instant::now() > deadline {
+            return Err("timeout: GPU zajęte przez zlecenie innego procesu".into());
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+fn read_registry() -> Option<Registry> {
+    std::fs::read_to_string(registry_path()).ok().and_then(|t| serde_json::from_str::<Registry>(&t).ok())
+}
+
+/// Zabija serwer zarejestrowany przez inny proces (zwalnia VRAM). Tylko gdy odpowiada naszym kluczem z rejestru
+/// i proces to naprawdę sd-server.exe.
+fn kill_foreign_server() {
+    if let Some(r) = read_registry() {
+        if r.pid != std::process::id() && alive(r.port, &r.token) && os::image_name(r.pid).is_some_and(|n| n == "sd-server.exe") {
+            os::terminate_and_wait(r.pid, 15_000);
+        }
+        if !alive(r.port, &r.token) {
+            let _ = std::fs::remove_file(registry_path());
+        }
+    }
+}
+
 /// Ciało zlecenia dla natywnego API `POST /sdcpp/v1/img_gen`.
 fn build_body(g: &GenJob, read_b64: impl Fn(&str) -> Result<String, String>) -> Result<Value, String> {
+    // sd-cli stosuje <lora:nazwa:waga> z promptu, sd-server ignoruje znaczniki i chce pola `lora` z plikiem względem --lora-model-dir
+    let (prompt, tags) = common::parse_lora_tags(&g.prompt);
+    let loras: Vec<Value> = match &g.lora_dir {
+        Some(dir) => tags
+            .iter()
+            .filter_map(|(name, w)| common::find_lora_file(Path::new(dir), name).map(|path| json!({ "path": path, "multiplier": w })))
+            .collect(),
+        None => vec![],
+    };
     let mut body = json!({
-        "prompt": g.prompt,
+        "prompt": prompt,
         "negative_prompt": g.negative,
         "width": g.width,
         "height": g.height,
         "seed": g.seed,
         "sample_params": { "sample_steps": g.steps, "guidance": { "txt_cfg": g.cfg } },
     });
+    if !loras.is_empty() {
+        body["lora"] = json!(loras);
+    }
     if let Some(i) = &g.init_image {
         body["init_image"] = json!(read_b64(i)?);
         body["strength"] = json!(g.strength);
@@ -205,23 +391,61 @@ impl Pool {
         Ok(())
     }
 
-    /// Zapewnia serwer dla danego klucza: własny, podłączony od innego procesu albo nowy.
-    fn ensure(&mut self, g: &GenJob) -> Result<(), String> {
+    fn healthy_for(&mut self, key: &Key) -> Option<bool> {
+        let h = self.cur.as_mut()?;
+        let dead = match h.child.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(Some(_))),
+            None => !alive(h.port, &h.token),
+        };
+        if dead {
+            self.cur = None; // nie ma czego zabijać
+            return None;
+        }
+        Some(h.key == *key)
+    }
+
+    fn attach_registered(&mut self, key: &Key) -> bool {
+        if let Some(r) = read_registry() {
+            if r.key == *key && alive(r.port, &r.token) {
+                self.cur = Some(Handle { port: r.port, token: r.token, key: key.clone(), child: None });
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Zapewnia serwer dla danego klucza: własny, podłączony od innego procesu albo nowy. Zwrócony znacznik
+    /// aktywności trzeba trzymać do końca zlecenia: do tego czasu żaden inny proces nie przełączy modelu.
+    fn ensure(&mut self, g: &GenJob) -> Result<Active, String> {
         let key = key_of(g)?;
-        if let Some(h) = self.cur.as_mut() {
-            let owned_dead = h.child.as_mut().is_some_and(|c| matches!(c.try_wait(), Ok(Some(_))));
-            if h.key == key && !owned_dead && (h.child.is_some() || alive(h.port, &h.token)) {
-                return Ok(());
+        match self.healthy_for(&key) {
+            Some(true) => return Ok(Active::begin()),
+            Some(false) => {} // mamy serwer z innym modelem: przełączenie poniżej
+            None => {
+                if self.attach_registered(&key) {
+                    return Ok(Active::begin());
+                }
             }
         }
+        // Przełączenie modelu: jeden proces naraz; czekamy aż inni skończą zlecenia, żeby nikomu nie zabić pracy w toku.
+        let _switch = TempLock::acquire("truchan-sd-switch.lock", g.timeout_secs)?;
+        if self.cur.is_none() && self.attach_registered(&key) {
+            return Ok(Active::begin());
+        }
+        wait_others_idle(g.timeout_secs)?;
         self.stop();
-        if let Some(r) = std::fs::read_to_string(registry_path()).ok().and_then(|t| serde_json::from_str::<Registry>(&t).ok()) {
-            if r.key == key && alive(r.port, &r.token) {
-                self.cur = Some(Handle { port: r.port, token: r.token, key, child: None });
-                return Ok(());
-            }
-        }
-        self.start(g, key)
+        kill_foreign_server();
+        self.start(g, key)?;
+        Ok(Active::begin()) // jeszcze pod blokadą przełączania
+    }
+
+    /// Zwalnia GPU dla zadań poza serwerem (upscale, TripoSR): zatrzymuje własny i zarejestrowany serwer,
+    /// ale dopiero gdy inni skończą swoje zlecenia.
+    pub fn release_gpu(&mut self, timeout_secs: u64) {
+        let Ok(_switch) = TempLock::acquire("truchan-sd-switch.lock", timeout_secs) else { return };
+        let _ = wait_others_idle(timeout_secs);
+        self.stop();
+        kill_foreign_server();
     }
 
     /// Generuje obraz na serwerze i zapisuje PNG do `g.out_path`. Zwraca czas w sekundach.
@@ -238,7 +462,7 @@ impl Pool {
     }
 
     fn try_generate(&mut self, g: &GenJob, t0: Instant) -> Result<f32, String> {
-        self.ensure(g)?;
+        let _active = self.ensure(g)?;
         let h = self.cur.as_ref().unwrap();
         let (port, token) = (h.port, h.token.clone());
         let body = build_body(g, file_b64)?;
@@ -312,10 +536,84 @@ mod tests {
     }
 
     #[test]
+    fn lora_tags_become_the_lora_field_and_leave_the_prompt() {
+        let dir = std::env::temp_dir().join(format!("truchan-body-lora-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("lcm.safetensors"), b"").unwrap();
+        let mut g = job();
+        g.prompt = "tower <lora:lcm:0.7> <lora:brak:1>".into();
+        g.lora_dir = Some(dir.to_string_lossy().into_owned());
+        let b = build_body(&g, |_| unreachable!()).unwrap();
+        assert_eq!(b["prompt"], "tower", "oba znaczniki (także brakującej LoRA) znikają z promptu");
+        let l = b["lora"].as_array().unwrap();
+        assert_eq!(l.len(), 1, "nieistniejąca LoRA jest pomijana");
+        assert_eq!(l[0]["path"], "lcm.safetensors");
+        assert!((l[0]["multiplier"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn missing_image_is_an_error_not_a_panic() {
         let mut g = job();
         g.init_image = Some("nie-ma.png".into());
         assert!(build_body(&g, file_b64).is_err());
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("truchan-worker-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn own_marker_does_not_block_us_but_a_live_foreign_one_does() {
+        let dir = scratch("active");
+        let _mine = Active::begin_in(&dir);
+        assert!(!others_active_in(&dir), "własny znacznik nie blokuje");
+        // żywy obcy proces: dziecko, które chwilę śpi
+        let mut child = Command::new("cmd").args(["/c", "ping", "-n", "6", "127.0.0.1"]).stdout(Stdio::null()).spawn().unwrap();
+        std::fs::write(dir.join(format!("{}_1", child.id())), b"").unwrap();
+        assert!(others_active_in(&dir), "żywy obcy proces blokuje przełączanie");
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!others_active_in(&dir), "po śmierci procesu znacznik przestaje blokować");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "stary znacznik został posprzątany, został tylko nasz");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marker_is_removed_when_job_ends() {
+        let dir = scratch("drop");
+        {
+            let _a = Active::begin_in(&dir);
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_reclaimed_from_dead_owner() {
+        let name = format!("truchan-test-lock-{}.lock", std::process::id());
+        let first = TempLock::acquire(&name, 1).unwrap();
+        assert!(TempLock::acquire(&name, 1).is_err(), "druga blokada w tym samym czasie nie przechodzi");
+        drop(first);
+        assert!(TempLock::acquire(&name, 1).is_ok(), "po zwolnieniu można ją wziąć");
+        // blokada po martwym procesie (PID, którego nie ma) jest odbierana
+        let path = std::env::temp_dir().join(&name);
+        std::fs::write(&path, "4294967290").unwrap();
+        assert!(TempLock::acquire(&name, 1).is_ok());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn process_helpers_report_identity() {
+        let me = std::process::id();
+        assert!(os::is_alive(me));
+        assert!(os::image_name(me).is_some_and(|n| n.ends_with(".exe")));
+        assert!(!os::is_alive(4294967290));
     }
 
     #[test]

@@ -234,6 +234,8 @@ pub struct GenRequest {
     pub height: Option<u32>,
     pub seed: Option<i64>,
     pub steps: Option<u32>,
+    /// guidance (cfg); domyślnie 1.0 dla modeli destylowanych, 7.0 dla pozostałych (LCM-LoRA: ok. 1.5)
+    pub cfg: Option<f32>,
     pub model: Option<String>,
     pub references: Vec<RefImage>,
     pub tags: Vec<String>,
@@ -815,7 +817,7 @@ impl Core {
             (false, "draft") => 12,
             _ => 25,
         });
-        let cfg = if distilled { 1.0 } else { 7.0 };
+        let cfg = req.cfg.unwrap_or(if distilled { 1.0 } else { 7.0 }).clamp(0.0, 30.0);
 
         let (mut prompt, mut negative) = (req.prompt.clone(), req.negative.clone().unwrap_or_default());
         if let Some(s) = &req.style {
@@ -835,6 +837,16 @@ impl Core {
             if references.is_empty() {
                 if let Some(r) = &st.reference_image {
                     references.push(RefImage { path: r.clone(), mode: "style".into(), strength: 0.3 });
+                }
+            }
+        }
+
+        // Brakująca LoRA jest po cichu pomijana przez sd (CLI i serwer): użytkownik ma o tym wiedzieć.
+        {
+            let lora_dir = self.cfg.models_dir.join("loras");
+            for (name, _) in common::parse_lora_tags(&prompt).1 {
+                if common::find_lora_file(&lora_dir, &name).is_none() {
+                    warnings.push(format!("LoRA '{name}' nie istnieje w {}: pominięta", lora_dir.display()));
                 }
             }
         }

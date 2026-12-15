@@ -33,7 +33,7 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
 }
 
 pub fn run_all(core: &Core) -> Vec<TestResult> {
-    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core)];
+    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core)];
     // Testy nie zostawiają śladów w bibliotece użytkownika.
     for a in core.assets().into_iter().filter(|a| a.tags.iter().any(|t| t.starts_with("selftest"))) {
         let _ = core.delete_asset(&a.id);
@@ -157,6 +157,46 @@ fn mcp_loopback(core: &Core) -> TestResult {
         return r(n, Status::Fail, "asset nie trafił do manifestu");
     }
     r(n, Status::Pass, format!("{count} narzędzi, generacja i wpis w manifeście OK"))
+}
+
+/// Test 6: LoRA z promptu musi realnie zmieniać obraz także na serwerze (sd-server sam ignoruje znaczniki `<lora:..>`).
+fn lora(core: &Core) -> TestResult {
+    let n = "6. LoRA (serwer stosuje znaczniki z promptu)";
+    let models = core.list_models();
+    let Some(l) = models.iter().find(|m| m.kind == "lora") else {
+        return r(n, Status::Skipped, format!("brak LoRA w {}", core.cfg.models_dir.join("loras").display()));
+    };
+    // LoRA bywają dla konkretnej rodziny modeli; bierzemy checkpoint SD 1.5 (LCM-LoRA), inaczej test nie jest rozstrzygający
+    let Some(ck) = models.iter().find(|m| m.kind == "checkpoint" && ["sd15", "v1-5", "sd1.5"].iter().any(|k| m.name.to_lowercase().contains(k))) else {
+        return r(n, Status::Skipped, "brak checkpointu SD 1.5 do porównania");
+    };
+    if let Some(why) = ready(core) {
+        return r(n, Status::Skipped, why);
+    }
+    let req = |prompt: String| GenRequest {
+        prompt, model: Some(ck.name.clone()), mode: Some("draft".into()), width: Some(256), height: Some(256), seed: Some(9), steps: Some(4), cfg: Some(1.5),
+        tags: vec!["selftest-lora".into()], ..Default::default()
+    };
+    let base = "a small stone tower on a green hill";
+    let (plain, with) = match (core.generate(req(base.into())), core.generate(req(format!("{base} <lora:{}:1>", l.name)))) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return r(n, Status::Fail, e),
+    };
+    let load = |p: &str| image::open(p).map(|i| i.to_rgb8());
+    let (Ok(a), Ok(b)) = (load(&plain.asset.image_path), load(&with.asset.image_path)) else {
+        return r(n, Status::Fail, "nie można wczytać wyników");
+    };
+    let diff = a.as_raw().iter().zip(b.as_raw()).map(|(x, y)| (*x as f32 - *y as f32).abs()).sum::<f32>() / a.as_raw().len() as f32;
+    if diff < 10.0 {
+        return r(n, Status::Fail, format!("LoRA '{}' nie zmieniła obrazu (różnica {diff:.1}); silnik: {}", l.name, with.engine));
+    }
+    match core.generate(req(format!("{base} <lora:__nie_ma_takiej__:1>"))) {
+        Ok(m) if m.warnings.iter().any(|w| w.contains("nie istnieje")) => {
+            r(n, Status::Pass, format!("'{}' zmienia obraz (różnica {diff:.0}), silnik {}; brakująca LoRA daje ostrzeżenie", l.name, with.engine))
+        }
+        Ok(_) => r(n, Status::Fail, "brakująca LoRA nie dała ostrzeżenia"),
+        Err(e) => r(n, Status::Fail, e),
+    }
 }
 
 /// Test 5: sprite z alfą -> siatka 3D przez prawdziwy TripoSR. SKIPPED bez środowiska 3D.

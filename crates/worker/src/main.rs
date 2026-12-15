@@ -39,11 +39,11 @@ fn run(job: Job, pool: &mut server::Pool) -> Outcome {
         Job::Gen(g) => gen(g, pool),
         // upscale i TripoSR potrzebują VRAM: serwer trzymający model musi go oddać
         Job::Upscale(u) => {
-            pool.stop();
+            pool.release_gpu(u.timeout_secs);
             upscale(u)
         }
         Job::Mesh3d(m) => {
-            pool.stop();
+            pool.release_gpu(m.timeout_secs);
             mesh3d(m)
         }
     }

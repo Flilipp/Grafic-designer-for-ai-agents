@@ -95,3 +95,81 @@ pub struct Response {
     pub id: u64,
     pub outcome: Outcome,
 }
+
+/// `<lora:nazwa:waga>` w prompcie -> (prompt bez znaczników, [(nazwa, waga)]); brak wagi = 1.0.
+pub fn parse_lora_tags(prompt: &str) -> (String, Vec<(String, f32)>) {
+    let (mut out, mut loras, mut rest) = (String::new(), Vec::new(), prompt);
+    while let Some(i) = rest.find("<lora:") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 6..];
+        let Some(j) = after.find('>') else {
+            out.push_str(&rest[i..]); // niezamknięty znacznik zostaje w tekście
+            rest = "";
+            break;
+        };
+        let inner = &after[..j];
+        let (name, w) = match inner.rsplit_once(':').and_then(|(n, w)| w.trim().parse::<f32>().ok().map(|w| (n, w))) {
+            Some((n, w)) => (n, w),
+            None => (inner, 1.0),
+        };
+        loras.push((name.trim().to_string(), w));
+        rest = &after[j + 1..];
+    }
+    out.push_str(rest);
+    (out.trim().to_string(), loras)
+}
+
+/// Plik LoRA o danej nazwie (bez rozszerzenia, bez rozróżniania wielkości liter) w katalogu LoRA, także w podfolderze
+/// gdy nazwa ma postać `podfolder/nazwa`. Zwraca ścieżkę względną względem katalogu, z ukośnikami `/`.
+pub fn find_lora_file(dir: &std::path::Path, name: &str) -> Option<String> {
+    const EXTS: [&str; 4] = ["safetensors", "ckpt", "pt", "gguf"];
+    let name = name.replace('\\', "/");
+    let (sub, stem) = match name.rsplit_once('/') {
+        Some((s, n)) => (Some(s), n),
+        None => (None, name.as_str()),
+    };
+    let base = sub.map_or(dir.to_path_buf(), |s| dir.join(s));
+    std::fs::read_dir(base).ok()?.flatten().find_map(|e| {
+        let p = e.path();
+        let ext = p.extension()?.to_str()?.to_lowercase();
+        let ok = EXTS.contains(&ext.as_str()) && p.file_stem()?.to_str()?.eq_ignore_ascii_case(stem);
+        ok.then(|| match sub {
+            Some(s) => format!("{s}/{}", p.file_name().unwrap().to_string_lossy()),
+            None => p.file_name().unwrap().to_string_lossy().into_owned(),
+        })
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lora_tags_are_parsed_and_stripped() {
+        let (p, l) = parse_lora_tags("a tower <lora:lcm_lora_sdv1_5:0.8> on a hill <lora:style/pixel:1>");
+        assert_eq!(p, "a tower  on a hill");
+        assert_eq!(l, vec![("lcm_lora_sdv1_5".to_string(), 0.8), ("style/pixel".to_string(), 1.0)]);
+    }
+
+    #[test]
+    fn lora_without_weight_and_broken_tags() {
+        assert_eq!(parse_lora_tags("x <lora:abc>").1, vec![("abc".to_string(), 1.0)]);
+        let (p, l) = parse_lora_tags("x <lora:abc");
+        assert_eq!((p.as_str(), l.len()), ("x <lora:abc", 0), "niezamknięty znacznik zostaje, bez LoRA");
+        assert_eq!(parse_lora_tags("zwykły prompt"), ("zwykły prompt".to_string(), vec![]));
+    }
+
+    #[test]
+    fn lora_file_lookup_ignores_case_and_extension() {
+        let d = std::env::temp_dir().join(format!("truchan-lora-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        std::fs::write(d.join("MyStyle.safetensors"), b"").unwrap();
+        std::fs::write(d.join("sub").join("Deep.ckpt"), b"").unwrap();
+        assert_eq!(find_lora_file(&d, "mystyle").as_deref(), Some("MyStyle.safetensors"));
+        assert_eq!(find_lora_file(&d, "sub/deep").as_deref(), Some("sub/Deep.ckpt"));
+        assert_eq!(find_lora_file(&d, "sub\\deep").as_deref(), Some("sub/Deep.ckpt"));
+        assert_eq!(find_lora_file(&d, "nie-ma"), None);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

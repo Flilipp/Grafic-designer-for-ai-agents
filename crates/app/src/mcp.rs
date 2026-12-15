@@ -14,7 +14,7 @@ pub fn tools() -> Value {
          "prompt":{"type":"string"},"negative":{"type":"string"},
          "mode":{"type":"string","enum":["auto","draft","final"],"default":"auto"},
          "style":{"type":"string","description":"realistic|fantasy|texture|concept lub własny preset (get_system_capabilities.styles)"},
-         "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},
+         "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},"cfg":{"type":"number","description":"guidance; domyślnie 1.0 (modele destylowane) lub 7.0; LoRA w prompcie: <lora:nazwa:waga>"},
          "model":{"type":"string","description":"nazwa z list_models"},"references":refs,
          "tags":{"type":"array","items":{"type":"string"}},"parent_id":{"type":"string"},
          "hires_scale":{"type":"number","description":"1<k<=4: dopracowanie w k razy większej rozdzielczości z zachowaniem kompozycji (szkic -> final)"},"hires_strength":{"type":"number","description":"0.05..1, domyślnie 0.4; niżej = wierniej szkicowi"},"tileable":{"type":"boolean","description":"natywnie bezszwowy wynik (--circular); domyślnie true dla style=texture"}},
