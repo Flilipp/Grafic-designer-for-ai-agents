@@ -74,7 +74,8 @@ pub fn seam_error(img: &RgbImage) -> f32 {
 
 // shortcut: wycinanie tła metodą color-key + flood fill od krawędzi. Działa dla jednolitego/prawie jednolitego tła
 // (prompt: "on plain white background"), nie dla złożonych scen. Upgrade: segmentacja u2net przez `ort`.
-pub fn remove_background(img: &RgbImage, tolerance: f32) -> RgbaImage {
+/// `strip_shadows`: neutralne (szare), jasne piksele połączone z tłem też liczą się jako tło (cienie pod obiektem).
+pub fn remove_background(img: &RgbImage, tolerance: f32, strip_shadows: bool) -> RgbaImage {
     let (w, h) = img.dimensions();
     let (wi, hi) = (w as usize, h as usize);
     let mut border: Vec<[u8; 3]> = Vec::new();
@@ -98,7 +99,9 @@ pub fn remove_background(img: &RgbImage, tolerance: f32) -> RgbaImage {
     let mut is_bg = vec![false; wi * hi];
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let seed = |x: usize, y: usize, is_bg: &mut Vec<bool>, stack: &mut Vec<(usize, usize)>| {
-        if !is_bg[y * wi + x] && dist(x, y) <= tolerance {
+        let p = img.get_pixel(x as u32, y as u32).0;
+        let shadow = strip_shadows && p.iter().max().unwrap() - p.iter().min().unwrap() < 16 && *p.iter().min().unwrap() > 150;
+        if !is_bg[y * wi + x] && (dist(x, y) <= tolerance || shadow) {
             is_bg[y * wi + x] = true;
             stack.push((x, y));
         }
@@ -178,7 +181,7 @@ mod tests {
             }
         }
         img.put_pixel(32, 32, Rgb([255, 255, 255])); // biały "błysk" wewnątrz obiektu
-        let out = remove_background(&img, 30.0);
+        let out = remove_background(&img, 30.0, false);
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         assert_eq!(out.get_pixel(20, 20).0[3], 255);
         assert_eq!(out.get_pixel(32, 32).0[3], 255, "biel otoczona obiektem nie jest tłem");

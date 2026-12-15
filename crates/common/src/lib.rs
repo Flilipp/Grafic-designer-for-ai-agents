@@ -43,11 +43,28 @@ pub struct UpscaleJob {
     pub timeout_secs: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct Mesh3dJob {
+    /// python z venv (CUDA), skrypt tools/tripo_run.py i klon TripoSR
+    pub python: String,
+    pub script: String,
+    pub repo: String,
+    pub hf_home: String,
+    /// PNG RGBA (obiekt na przezroczystym tle)
+    pub input: String,
+    pub out_dir: String,
+    pub mc_resolution: u32,
+    /// 0 = bez redukcji trójkątów
+    pub faces: u32,
+    pub timeout_secs: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Job {
     Ping,
     Gen(GenJob),
     Upscale(UpscaleJob),
+    Mesh3d(Mesh3dJob),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -60,6 +77,8 @@ pub struct Request {
 pub enum Outcome {
     Pong,
     Done { out_path: String, secs: f32, it_per_s: Option<f32> },
+    /// stats = JSON z linii `RESULT ...` skryptu 3D
+    Mesh { out_dir: String, stats: String, secs: f32 },
     /// kind: oom | timeout | sd_failed | no_output | panic | protocol
     Error { kind: String, message: String },
 }

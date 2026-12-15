@@ -28,6 +28,11 @@ Przetestowane na RTX 5070 Ti: `flux1-schnell-Q4_K_S.gguf` (city96/FLUX.1-schnell
 `ae.safetensors` z oficjalnego repo BFL wymaga logowania (401); działa publiczna kopia `Comfy-Org/Lumina_Image_2.0_Repackaged/split_files/vae/ae.safetensors`.
 Upscale: `models\upscale\RealESRGAN_x4plus.pth` (github.com/xinntao/Real-ESRGAN, release v0.1.0).
 
+## Modele 3D
+`generate_model_3d` robi siatkę 3D (GLB + OBJ z kolorami wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
+Środowisko instaluje `setup-3d.ps1` (venv z PyTorch CUDA 12.8, klon TripoSR, wagi; około 6 GB, bez admina). Wersja `transformers` jest przypięta do 4.46.3, bo nowsze zmieniają nazwy warstw ViT i wagi się nie ładują.
+Siatka ma oś Y w górę (jak glTF). Ograniczenia: kolory są w wierzchołkach, nie w teksturze; siatka nie jest szczelna; tył obiektu model domyślnie "dopowiada"; cień pod obiektem potrafi dać artefakt (obiekt musi dać się wyciąć z jednolitego tła).
+
 ## Klient MCP
 stdio (np. Claude Code):
 ```json
@@ -35,12 +40,12 @@ stdio (np. Claude Code):
 ```
 HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nasłuch tylko na 127.0.0.1. Tryb bez GUI: `truchan.exe --mcp-http`.
 
-Narzędzia: `generate_asset`, `search_existing_assets`, `get_system_capabilities`, `list_models`.
+Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `save_style_preset`, `get_system_capabilities`, `list_models`.
 `generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku. Zatwierdzony szkic powiększasz bez zmiany kompozycji: `upscale_asset` (ESRGAN 4x) albo `generate_asset` z tym samym promptem i seedem, `mode=final`, rozmiarem szkicu i `hires_scale=2` (siła dopracowania `hires_strength`, domyślnie 0.4). Sam `mode=final` w innym rozmiarze daje inną scenę; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
 ## Stan i ograniczenia
 - Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.
-- ControlNet jest podpięty, ale nietestowany; obraz sterujący musi być gotową mapą krawędzi/głębi (sd-cli nie ma preprocessingu).
+- ControlNet działa (SD 1.5 + `control_v11p_sd15_canny`, test: kontury z mapy krawędzi zachowane); obraz sterujący musi być gotową mapą krawędzi/głębi (sd-cli nie ma preprocessingu), a FLUX nie jest wspierany.
 - Tekstury: `style=texture` włącza `--circular` (natywnie bezszwowe, parametr `tileable`; 1024 px trwa ok. 2 min). `process_game_asset seamless` to awaryjne mieszanie krawędzi, które zostawia lekkie "duchy" na obrazach ze strukturą.
 - Alfa działa dla jednolitego tła (flood fill), nie dla złożonych scen.
 - IP-Adapter nie jest wspierany przez sd.cpp: tryb `style` to img2img o niskiej sile. Używany jest tylko pierwszy obraz referencyjny.

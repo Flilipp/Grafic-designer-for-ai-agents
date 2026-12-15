@@ -106,6 +106,8 @@ pub struct Asset {
     #[serde(default)]
     pub pbr: std::collections::BTreeMap<String, String>,
     #[serde(default)]
+    pub mesh: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
     pub tags: Vec<String>,
     pub parent_id: Option<String>,
     #[serde(default)]
@@ -149,6 +151,30 @@ pub struct GenRequest {
     pub hires_scale: Option<f32>,
     /// 0..1: im niżej, tym wierniejsze szkicowi (domyślnie 0.4)
     pub hires_strength: Option<f32>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct Model3dRequest {
+    /// opis obiektu (generuje obraz referencyjny) albo asset_id istniejącego obrazu
+    pub prompt: Option<String>,
+    pub asset_id: Option<String>,
+    pub seed: Option<i64>,
+    pub model: Option<String>,
+    /// docelowa liczba trójkątów (domyślnie 20000, 0 = bez redukcji)
+    pub faces: Option<u32>,
+    /// rozdzielczość marching cubes 64..512 (domyślnie 256)
+    pub resolution: Option<u32>,
+    /// tolerancja wycinania tła (domyślnie 40; cienie neutralne i jasne są usuwane osobno)
+    pub alpha_tolerance: Option<f32>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct Model3dReply {
+    pub asset: Asset,
+    pub stats: Value,
+    pub secs: f32,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -259,6 +285,7 @@ impl Core {
             "hardware": self.hw,
             "sd_exe": self.hw.sd_exe(&self.cfg.bin_dir).map(|p| p.to_string_lossy().into_owned()),
             "worker_exe_exists": self.cfg.worker_exe.is_file(),
+            "model3d_ready": self.model3d_ready(),
             "queue_pending": self.pending.load(Ordering::SeqCst),
             "assets_in_manifest": self.manifest.lock().unwrap().len(),
             "models": { "checkpoints": count("checkpoint"), "loras": count("lora") },
@@ -382,7 +409,7 @@ impl Core {
             save("roughness", "roughness.png", pp::roughness_map(&cur).into())?;
         }
         if ops.iter().any(|o| o == "alpha") {
-            save("alpha", "alpha.png", pp::remove_background(&cur, tolerance).into())?;
+            save("alpha", "alpha.png", pp::remove_background(&cur, tolerance, false).into())?;
         }
         let files = made.iter().map(|m| m.1.clone()).collect();
         let a = self.update_asset(id, |a| a.pbr.extend(made))?;
@@ -418,7 +445,7 @@ impl Core {
         let secs = match self.call_worker(job, Duration::from_secs(660)) {
             Outcome::Done { secs, .. } => secs,
             Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
-            Outcome::Pong => return Err("nieoczekiwana odpowiedź workera".into()),
+            _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
         let img = image::open(&out).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?;
         let thumb = out_dir.join("thumb.png");
@@ -437,6 +464,79 @@ impl Core {
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None })
+    }
+
+    fn model3d_paths(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let d = &self.cfg.three_d_dir;
+        (d.join("venv").join("Scripts").join("python.exe"), d.join("tripo_run.py"), d.join("TripoSR"), d.join("hf"))
+    }
+
+    pub fn model3d_ready(&self) -> bool {
+        let (py, script, repo, _) = self.model3d_paths();
+        py.is_file() && script.is_file() && repo.is_dir()
+    }
+
+    /// Tekst lub obraz -> obiekt z przezroczystym tłem -> siatka 3D (GLB + OBJ, kolory wierzchołków).
+    pub fn generate_model_3d(&self, req: Model3dRequest) -> Result<Model3dReply, String> {
+        if !self.model3d_ready() {
+            return Err(format!("brak środowiska 3D w {} (uruchom setup-3d.ps1)", self.cfg.three_d_dir.display()));
+        }
+        let mut asset = match (&req.asset_id, &req.prompt) {
+            (Some(id), _) => self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?,
+            (None, Some(p)) if !p.trim().is_empty() => {
+                let mut tags = req.tags.clone();
+                tags.push("model3d".into());
+                self.generate(GenRequest {
+                    prompt: format!("{p}, single object, centered, isolated on a plain pure white background, no shadow, no floor, evenly lit, 3d render, game asset"),
+                    negative: Some("multiple objects, text, watermark, ground, floor, cast shadow, cropped, busy background".into()),
+                    mode: Some("draft".into()),
+                    width: Some(768),
+                    height: Some(768),
+                    seed: req.seed,
+                    model: req.model.clone(),
+                    tags,
+                    ..Default::default()
+                })?
+                .asset
+            }
+            _ => return Err("podaj prompt albo asset_id".into()),
+        };
+        let dir = Path::new(&asset.image_path).parent().unwrap().to_path_buf();
+
+        let rgb = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
+        let cut = crate::postprocess::remove_background(&rgb, req.alpha_tolerance.unwrap_or(40.0), true);
+        let fg = cut.pixels().filter(|p| p.0[3] > 8).count() as f32 / (cut.width() * cut.height()) as f32;
+        if !(0.02..=0.9).contains(&fg) {
+            return Err(format!("nie udało się wyciąć obiektu (obiekt zajmuje {:.0}% obrazu); tło musi być jednolite, spróbuj innego seeda lub alpha_tolerance", fg * 100.0));
+        }
+        let cutout = dir.join("cutout.png");
+        cut.save(&cutout).map_err(|e| e.to_string())?;
+
+        let (python, script, repo, hf) = self.model3d_paths();
+        let out_dir = dir.join("mesh");
+        let job = Job::Mesh3d(Mesh3dJob {
+            python: python.to_string_lossy().into_owned(),
+            script: script.to_string_lossy().into_owned(),
+            repo: repo.to_string_lossy().into_owned(),
+            hf_home: hf.to_string_lossy().into_owned(),
+            input: cutout.to_string_lossy().into_owned(),
+            out_dir: out_dir.to_string_lossy().into_owned(),
+            mc_resolution: req.resolution.unwrap_or(256).clamp(64, 512),
+            faces: req.faces.unwrap_or(20000),
+            timeout_secs: 900,
+        });
+        let (stats, secs) = match self.call_worker(job, Duration::from_secs(960)) {
+            Outcome::Mesh { stats, secs, .. } => (serde_json::from_str::<Value>(&stats).map_err(|e| e.to_string())?, secs),
+            Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
+            _ => return Err("nieoczekiwana odpowiedź workera".into()),
+        };
+        let (glb, obj) = (out_dir.join("model.glb"), out_dir.join("model.obj"));
+        asset = self.update_asset(&asset.id, |a| {
+            a.mesh.insert("glb".into(), glb.to_string_lossy().into_owned());
+            a.mesh.insert("obj".into(), obj.to_string_lossy().into_owned());
+            a.mesh.insert("cutout".into(), cutout.to_string_lossy().into_owned());
+        })?;
+        Ok(Model3dReply { asset, stats, secs })
     }
 
     pub fn generate(&self, req: GenRequest) -> Result<GenReply, String> {
@@ -580,7 +680,7 @@ impl Core {
         let (secs, it_per_s) = match self.call_worker(job, Duration::from_secs(960)) {
             Outcome::Done { secs, it_per_s, .. } => (secs, it_per_s),
             Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
-            Outcome::Pong => return Err("nieoczekiwana odpowiedź workera".into()),
+            _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
 
         // Weryfikacja i miniatura; uszkodzony PNG to błąd, nie sukces.
@@ -604,6 +704,7 @@ impl Core {
             image_path: image_path.to_string_lossy().into_owned(),
             thumb_path: thumb_path.to_string_lossy().into_owned(),
             pbr: Default::default(),
+            mesh: Default::default(),
             tags: req.tags,
             parent_id: req.parent_id,
             refs: references,

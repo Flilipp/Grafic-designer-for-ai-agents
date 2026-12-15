@@ -8,6 +8,13 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub http_port: u16,
     pub worker_exe: PathBuf,
+    /// venv z CUDA, klon TripoSR i skrypt (setup-3d.ps1)
+    #[serde(default = "default_3d")]
+    pub three_d_dir: PathBuf,
+}
+
+fn default_3d() -> PathBuf {
+    home().join("3d")
 }
 
 /// Katalog domowy: TRUCHAN_HOME albo folder z exe. Nic nie jest zahardcodowane pod jeden komputer.
@@ -26,6 +33,7 @@ impl Config {
             data_dir: home.join("data"),
             http_port: 8765,
             worker_exe: home.join("truchan-worker.exe"),
+            three_d_dir: home.join("3d"),
         }
     }
 

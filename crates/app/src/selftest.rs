@@ -33,7 +33,7 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
 }
 
 pub fn run_all(core: &Core) -> Vec<TestResult> {
-    vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core)]
+    vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core)]
 }
 
 fn hardware_ipc(core: &Core) -> TestResult {
@@ -113,7 +113,7 @@ fn postprocess() -> TestResult {
             sprite.put_pixel(x, y, Rgb([200, 30, 30]));
         }
     }
-    let a = pp::remove_background(&sprite, 30.0);
+    let a = pp::remove_background(&sprite, 30.0, false);
     if a.get_pixel(0, 0).0[3] != 0 || a.get_pixel(32, 32).0[3] != 255 {
         return r(n, Status::Fail, "kanał alfa: tło nie jest przezroczyste albo obiekt jest");
     }
@@ -147,6 +147,46 @@ fn mcp_loopback(core: &Core) -> TestResult {
         return r(n, Status::Fail, "asset nie trafił do manifestu");
     }
     r(n, Status::Pass, format!("{count} narzędzi, generacja i wpis w manifeście OK"))
+}
+
+/// Test 5: sprite z alfą -> siatka 3D przez prawdziwy TripoSR. SKIPPED bez środowiska 3D.
+fn model3d(core: &Core) -> TestResult {
+    use image::{Rgba, RgbaImage};
+    let n = "5. Model 3D (TripoSR)";
+    if !core.model3d_ready() {
+        return r(n, Status::Skipped, format!("brak środowiska w {} (setup-3d.ps1)", core.cfg.three_d_dir.display()));
+    }
+    // Syntetyczny obiekt: kolorowa kula z cieniowaniem na przezroczystym tle.
+    let sprite = RgbaImage::from_fn(256, 256, |x, y| {
+        let (dx, dy) = (x as f32 - 128.0, y as f32 - 128.0);
+        let d = (dx * dx + dy * dy).sqrt();
+        if d > 90.0 { Rgba([0, 0, 0, 0]) } else { let l = 1.0 - d / 120.0; Rgba([(200.0 * l) as u8, (60.0 * l) as u8, (50.0 * l) as u8, 255]) }
+    });
+    let dir = core.cfg.data_dir.join("selftest3d");
+    let _ = std::fs::create_dir_all(&dir);
+    let input = dir.join("sprite.png");
+    if let Err(e) = sprite.save(&input) {
+        return r(n, Status::Fail, e.to_string());
+    }
+    let (python, script, repo, hf) = (
+        core.cfg.three_d_dir.join("venv").join("Scripts").join("python.exe"),
+        core.cfg.three_d_dir.join("tripo_run.py"),
+        core.cfg.three_d_dir.join("TripoSR"),
+        core.cfg.three_d_dir.join("hf"),
+    );
+    let job = Job::Mesh3d(Mesh3dJob {
+        python: python.to_string_lossy().into(), script: script.to_string_lossy().into(), repo: repo.to_string_lossy().into(), hf_home: hf.to_string_lossy().into(),
+        input: input.to_string_lossy().into(), out_dir: dir.join("mesh").to_string_lossy().into(), mc_resolution: 128, faces: 5000, timeout_secs: 600,
+    });
+    match core.call_worker(job, Duration::from_secs(660)) {
+        Outcome::Mesh { out_dir, stats, secs } => {
+            let glb = std::path::Path::new(&out_dir).join("model.glb");
+            let faces = serde_json::from_str::<serde_json::Value>(&stats).ok().and_then(|v| v["faces"].as_u64()).unwrap_or(0);
+            if glb.is_file() && faces > 100 { r(n, Status::Pass, format!("{faces} trójkątów, {secs:.0}s, {stats}")) } else { r(n, Status::Fail, format!("pusty wynik: {stats}")) }
+        }
+        Outcome::Error { kind, message } => r(n, Status::Fail, format!("[{kind}] {message}")),
+        _ => r(n, Status::Fail, "nieoczekiwana odpowiedź workera"),
+    }
 }
 
 /// CLI: wypisuje wyniki, zwraca kod wyjścia (1 gdy cokolwiek FAIL).

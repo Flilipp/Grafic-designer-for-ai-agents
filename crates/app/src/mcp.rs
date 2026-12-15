@@ -27,6 +27,8 @@ pub fn tools() -> Value {
        "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"operations":{"type":"array","items":{"type":"string","enum":["seamless","pbr","alpha"]}},"alpha_tolerance":{"type":"number","default":30}},"required":["id","operations"]}},
       {"name":"save_style_preset","description":"Zapisuje profil stylu projektu (słowa kluczowe, LoRA, opcjonalny obraz stylu), używany potem jako generate_asset.style.",
        "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"keywords":{"type":"string"},"negative":{"type":"string"},"loras":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"weight":{"type":"number"}},"required":["name","weight"]}},"reference_image":{"type":"string"}},"required":["name","keywords"]}},
+      {"name":"generate_model_3d","description":"Tworzy model 3D (GLB + OBJ z kolorami wierzchołków, TripoSR) z opisu tekstowego albo z istniejącego zasobu (asset_id). Obiekt musi dać się wyciąć z jednolitego tła; przy prompcie aplikacja sama generuje obraz na białym tle. Trwa od kilkudziesięciu sekund do kilku minut.",
+       "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"opis jednego obiektu, np. 'wooden treasure chest'"},"asset_id":{"type":"string"},"seed":{"type":"integer"},"model":{"type":"string"},"faces":{"type":"integer","description":"docelowa liczba trójkątów, domyślnie 20000, 0 = bez redukcji"},"resolution":{"type":"integer","description":"marching cubes 64..512, domyślnie 256"},"alpha_tolerance":{"type":"number","default":40},"tags":{"type":"array","items":{"type":"string"}}}}},
       {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
       {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
     ])
@@ -62,6 +64,13 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
                 Err(e) => text(&json!({"error": e}), true),
             }
         }
+        "generate_model_3d" => match serde_json::from_value::<crate::core::Model3dRequest>(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => match core.generate_model_3d(req) {
+                Ok(r) => text(&json!(r), false),
+                Err(e) => text(&json!({"error": e}), true),
+            },
+        },
         "save_style_preset" => match serde_json::from_value::<crate::core::StylePreset>(args) {
             Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
             Ok(p) => match core.save_style(&p) {
@@ -212,7 +221,7 @@ mod tests {
         assert_eq!(r["result"]["serverInfo"]["name"], "truchan");
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "get_system_capabilities", "list_models"]);
+        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "generate_model_3d", "get_system_capabilities", "list_models"]);
         assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);

@@ -191,12 +191,17 @@ impl GuiApp {
                     if ui.button("Wytnij tło (alfa)").clicked() {
                         op = Some(vec!["alpha".into()]);
                     }
+                    if ui.add_enabled(self.core.model3d_ready(), egui::Button::new("Model 3D (GLB)")).clicked() {
+                        op = Some(vec!["model3d".into()]);
+                    }
                     if let Some(ops) = op {
                         // w wątku, żeby okno nie zamarzało na czas upscale/obróbki
                         let (tx, rx) = mpsc::channel();
                         let (core, ctx2, id) = (self.core.clone(), ctx.clone(), id.clone());
                         std::thread::spawn(move || {
-                            let r = if ops.is_empty() { core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) };
+                            let r = if ops == ["model3d"] {
+                                core.generate_model_3d(crate::core::Model3dRequest { asset_id: Some(id.clone()), ..Default::default() }).map(|r| r.asset.mesh.get("glb").cloned().unwrap_or_default())
+                            } else if ops.is_empty() { core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) };
                             let _ = tx.send(match r {
                                 Ok(f) => format!("Zapisano: {f}"),
                                 Err(e) => format!("Błąd: {e}"),

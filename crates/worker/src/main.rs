@@ -34,6 +34,7 @@ fn run(job: Job) -> Outcome {
         Job::Ping => Outcome::Pong,
         Job::Gen(g) => gen(g),
         Job::Upscale(u) => upscale(u),
+        Job::Mesh3d(m) => mesh3d(m),
     }
 }
 
@@ -89,14 +90,21 @@ fn upscale(u: UpscaleJob) -> Outcome {
 }
 
 /// Uruchamia proces z limitem czasu. Crash/OOM/timeout zwraca Error, worker żyje dalej.
-fn exec(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
+fn exec(cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
+    match exec_raw(cmd, out_path, timeout_secs) {
+        Ok((log, secs)) => Outcome::Done { out_path: out_path.to_string(), secs, it_per_s: parse_speed(&log) },
+        Err(e) => e,
+    }
+}
+
+fn exec_raw(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Result<(String, f32), Outcome> {
     // CREATE_NO_WINDOW
     cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let start = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return err("sd_failed", format!("nie można uruchomić procesu: {e}")),
+        Err(e) => return Err(err("sd_failed", format!("nie można uruchomić procesu: {e}"))),
     };
     // Drenaż potoków w wątkach, inaczej proces potrafi zablokować się na pełnym buforze.
     let drain = |mut r: Box<dyn Read + Send>| {
@@ -116,10 +124,10 @@ fn exec(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
             Ok(None) if Instant::now() > deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return err("timeout", format!("proces przekroczył {timeout_secs} s i został zabity"));
+                return Err(err("timeout", format!("proces przekroczył {timeout_secs} s i został zabity")));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-            Err(e) => return err("sd_failed", e.to_string()),
+            Err(e) => return Err(err("sd_failed", e.to_string())),
         }
     };
     let log = format!("{}
@@ -138,10 +146,32 @@ fn exec(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
         let tail: Vec<&str> = log.lines().rev().filter(|l| !l.trim().is_empty()).take(12).collect();
         let tail = tail.into_iter().rev().collect::<Vec<_>>().join("
 ");
-        return err(kind, format!("proces zakończył z kodem {:?}
-{tail}", status.code()));
+        let tail: String = { let c: Vec<char> = tail.chars().collect(); c[c.len().saturating_sub(1500)..].iter().collect() };
+        return Err(err(kind, format!("proces zakończył z kodem {:?}\n{tail}", status.code())));
     }
-    Outcome::Done { out_path: out_path.to_string(), secs, it_per_s: parse_speed(&log) }
+    Ok((log, secs))
+}
+
+fn mesh3d(m: Mesh3dJob) -> Outcome {
+    for p in [&m.python, &m.script, &m.input] {
+        if !std::path::Path::new(p).is_file() {
+            return err("sd_failed", format!("brak pliku: {p} (uruchom setup-3d.ps1)"));
+        }
+    }
+    let glb = std::path::Path::new(&m.out_dir).join("model.glb");
+    let _ = std::fs::remove_file(&glb);
+    let mut cmd = Command::new(&m.python);
+    cmd.args(["-u", &m.script, "--input", &m.input, "--out-dir", &m.out_dir, "--repo", &m.repo])
+        .args(["--mc-resolution", &m.mc_resolution.to_string(), "--faces", &m.faces.to_string()])
+        .env("HF_HOME", &m.hf_home)
+        .env("PYTHONIOENCODING", "utf-8");
+    match exec_raw(cmd, &glb.to_string_lossy(), m.timeout_secs) {
+        Ok((log, secs)) => match log.lines().rev().find_map(|l| l.strip_prefix("RESULT ")) {
+            Some(stats) => Outcome::Mesh { out_dir: m.out_dir, stats: stats.to_string(), secs },
+            None => err("no_output", "skrypt 3D nie zwrócił wyniku".into()),
+        },
+        Err(e) => e,
+    }
 }
 
 /// Ostatni "X it/s" lub "X s/it" z paska postępu (segmenty rozdzielone \r lub \n).
