@@ -334,6 +334,17 @@ fn builtin_styles() -> Vec<StylePreset> {
     .to_vec()
 }
 
+/// Heurystyka: czy opis wygląda na polski. Modele (FLUX, SD) rozumieją praktycznie tylko angielski i przy polskim
+/// opisie rysują coś zupełnie innego, więc lepiej ostrzec niż milczeć. Polskie znaki albo typowe polskie słowa.
+pub fn looks_polish(text: &str) -> bool {
+    const COMMON: [&str; 28] = [
+        "drewniana", "drewniany", "skrzynka", "dom", "domek", "kot", "pies", "miecz", "zamek", "las", "woda", "czerwony", "niebieski", "zielony",
+        "mały", "mała", "duży", "duża", "stary", "stara", "człowiek", "kobieta", "mężczyzna", "samochód", "drzewo", "góra", "rycerz", "smok",
+    ];
+    let t = text.to_lowercase();
+    t.chars().any(|c| "ąćęłńóśźż".contains(c)) || t.split(|c: char| !c.is_alphabetic()).any(|w| COMMON.contains(&w))
+}
+
 /// Windows: ścieżki bez rozróżniania wielkości liter i separatorów (`D:\Gotuje` == `d:/gotuje`).
 fn is_strictly_under(path: &Path, root: &Path) -> bool {
     let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
@@ -894,6 +905,12 @@ impl Core {
             _ => 25,
         });
         let cfg = req.cfg.unwrap_or(if distilled { 1.0 } else { 7.0 }).clamp(0.0, 30.0);
+        if looks_polish(&req.prompt) {
+            warnings.push("prompt wygląda na polski: modele (FLUX, SD) rozumieją najlepiej angielski i przy polskim opisie często rysują coś zupełnie innego. Przetłumacz opis na angielski (np. 'a small wooden box').".into());
+        }
+        if cfg <= 1.0 && req.negative.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+            warnings.push("negatywny prompt jest ignorowany przy cfg 1.0 (modele destylowane, np. FLUX schnell). Opisz to, czego nie chcesz, w głównym prompcie albo użyj modelu z cfg > 1 (np. SD 1.5 lub SDXL) i parametru cfg.".into());
+        }
 
         let (mut prompt, mut negative) = (req.prompt.clone(), req.negative.clone().unwrap_or_default());
         if let Some(s) = &req.style {
@@ -1107,6 +1124,17 @@ mod tests {
         assert_eq!(a.assets().len(), 80);
         assert_eq!(b.assets().len(), 80, "drugi proces widzi zapisy pierwszego");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn polish_prompts_are_detected_but_english_ones_are_not() {
+        assert!(looks_polish("Drewniana skrzynka mała"), "z polskimi znakami");
+        assert!(looks_polish("drewniana skrzynka"), "bez polskich znaków, ale typowe słowa");
+        assert!(looks_polish("Zielony Smok nad jeziorem"));
+        assert!(!looks_polish("a small wooden box"));
+        assert!(!looks_polish("mossy cobblestone ground, top-down view"));
+        assert!(!looks_polish("a man in a domed hall"), "'dom' jako część słowa nie liczy się");
+        assert!(!looks_polish(""));
     }
 
     #[test]

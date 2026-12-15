@@ -68,7 +68,8 @@ Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `proces
 - Manifest jest bezpieczny dla wielu procesów naraz (GUI, `--mcp-stdio`, `--mcp-http`): blokada pliku, odczyt przed zapisem. Uszkodzony `manifest.json` jest kopiowany do `manifest.json.corrupt-*`, a nie nadpisywany.
 - GUI używa renderera wgpu (DirectX 12). Renderer OpenGL dawał puste okno na hybrydowej grafice AMD iGPU + NVIDIA.
 - `fetch-binaries.ps1` weryfikuje sumy SHA-256 z API GitHuba.
-- Modele z dyfuzją destylowaną (FLUX schnell) pracują z cfg 1.0, więc negatywny prompt nie ma wpływu na wynik.
+- Modele z dyfuzją destylowaną (FLUX schnell) pracują z cfg 1.0, więc negatywny prompt nie ma wpływu na wynik; aplikacja ostrzega o tym w `warnings`.
+- **Opisuj obrazy po angielsku.** FLUX i SD rozumieją praktycznie tylko angielski: ten sam seed z opisem „Drewniana skrzynka mała” dał przypadkowy zimowy pejzaż, a z „a small wooden box” dokładnie małą drewnianą skrzynkę. Aplikacja wykrywa polski opis i ostrzega, ale go nie tłumaczy (agent AI przez MCP powinien tłumaczyć sam).
 
 ## Stan i ograniczenia
 - Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.
