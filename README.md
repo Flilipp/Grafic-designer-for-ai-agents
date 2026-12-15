@@ -1,0 +1,41 @@
+# Truchan
+
+Natywna aplikacja Windows (Rust, egui) do lokalnego generowania grafik pod gry. Steruje nią GUI albo agent AI przez MCP.
+Inferencję robi gotowy `stable-diffusion.cpp` (CUDA 12 / Vulkan / CPU) w osobnym procesie.
+
+## Architektura
+- `truchan.exe`: GUI, serwer MCP (stdio i HTTP/SSE), manifest zasobów, testy.
+- `truchan-worker.exe`: proces roboczy. Uruchamia `sd.exe` jako proces potomny. OOM albo crash `sd.exe` kończy się błędem w odpowiedzi, a okno i sesja MCP żyją dalej. Komunikacja: JSON lines przez stdin/stdout workera.
+- Sprzęt jest wykrywany przy każdym starcie (NVML, bez CUDA Toolkit). Profil: ≤7 GB LowVram, ≤14 GB Balanced, więcej Max. Bez NVIDII: wariant CPU/Vulkan `sd`.
+
+## Budowanie i uruchomienie
+```powershell
+powershell -ExecutionPolicy Bypass -File build.ps1            # składa dist\
+powershell -ExecutionPolicy Bypass -File fetch-binaries.ps1   # pobiera sd.cpp do dist\bin (pyta o zgodę; -ListOnly = tylko lista)
+dist\truchan.exe            # GUI (+ MCP HTTP w tle, port z config.json, domyślnie 8765)
+dist\truchan.exe --run-tests
+```
+
+## Modele
+Wrzuć pliki do `dist\models\`:
+- `checkpoints\` – `.safetensors` (SD 1.5, SDXL, SDXL-Turbo...) lub `.gguf` (Flux).
+- `.gguf` (Flux) wymaga też `vae\ae.safetensors` oraz `text_encoders\clip_l*` i `t5xxl*`.
+- `loras\` – LoRA, wołane w prompcie składnią `<lora:nazwa:0.8>`.
+Modele destylowane (nazwa zawiera `schnell`, `turbo`, `lightning`, `lcm`, `hyper`) dostają 4 kroki i cfg 1.0.
+Sprawdź licencję modelu przed użyciem komercyjnym.
+
+## Klient MCP
+stdio (np. Claude Code):
+```json
+{ "mcpServers": { "truchan": { "command": "D:\ścieżka\dist\truchan.exe", "args": ["--mcp-stdio"] } } }
+```
+HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nasłuch tylko na 127.0.0.1. Tryb bez GUI: `truchan.exe --mcp-http`.
+
+Narzędzia: `generate_asset`, `search_existing_assets`, `get_system_capabilities`, `list_models`.
+`generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
+
+## Stan i ograniczenia
+- Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, testy 1, 2 i 4.
+- Brak (Etap 2): `upscale_asset`, `process_game_asset` (PBR, tiling, alfa), ControlNet, presety stylu zapisywane przez użytkownika.
+- IP-Adapter nie jest wspierany przez sd.cpp: tryb `style` to img2img o niskiej sile. Używany jest tylko pierwszy obraz referencyjny.
+- GUI zamyka konsolę przy starcie, więc przy dwukliku okno konsoli mignie.

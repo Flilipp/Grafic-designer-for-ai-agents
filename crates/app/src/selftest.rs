@@ -1,0 +1,135 @@
+//! Testy wbudowane: `truchan.exe --run-tests` oraz zakładka Diagnostyka. Brak modelu/binarki = SKIPPED, nigdy fałszywe PASS.
+use crate::core::{Core, GenRequest, RefImage};
+use crate::mcp;
+use common::*;
+use serde_json::json;
+use std::time::Duration;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Status {
+    Pass,
+    Fail,
+    Skipped,
+}
+
+#[derive(Clone, Debug)]
+pub struct TestResult {
+    pub name: &'static str,
+    pub status: Status,
+    pub detail: String,
+}
+
+fn r(name: &'static str, status: Status, detail: impl Into<String>) -> TestResult {
+    TestResult { name, status, detail: detail.into() }
+}
+
+/// Obraz nie może być jednolity (czarny/biały): odchylenie standardowe jasności > progu.
+fn pixels_ok(path: &str) -> Result<f32, String> {
+    let img = image::open(path).map_err(|e| e.to_string())?.to_luma8();
+    let n = img.as_raw().len() as f32;
+    let mean = img.as_raw().iter().map(|&p| p as f32).sum::<f32>() / n;
+    let sd = (img.as_raw().iter().map(|&p| (p as f32 - mean).powi(2)).sum::<f32>() / n).sqrt();
+    if sd < 3.0 { Err(format!("obraz jednolity (sd={sd:.2})")) } else { Ok(sd) }
+}
+
+pub fn run_all(core: &Core) -> Vec<TestResult> {
+    vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core)]
+}
+
+fn hardware_ipc(core: &Core) -> TestResult {
+    let n = "1. Sprzęt i IPC workera";
+    if !core.cfg.worker_exe.is_file() {
+        return r(n, Status::Fail, format!("brak {}", core.cfg.worker_exe.display()));
+    }
+    let hw = &core.hw;
+    let info = format!("{:?} {}MB cc={:?} wątki={} RAM={}MB profil={:?}", hw.gpu_name, hw.vram_mb, hw.compute_capability, hw.cpu_threads, hw.ram_mb, hw.profile);
+    if !matches!(core.call_worker(Job::Ping, Duration::from_secs(10)), Outcome::Pong) {
+        return r(n, Status::Fail, "worker nie odpowiada na Ping");
+    }
+    // Odporność: zadanie z nieistniejącym sd.exe musi dać Error, a worker ma dalej żyć.
+    let bad = Job::Gen(GenJob { sd_exe: "Z:\\nie\\ma\\sd.exe".into(), out_path: std::env::temp_dir().join("truchan-bad.png").to_string_lossy().into(), timeout_secs: 5, ..Default::default() });
+    if !matches!(core.call_worker(bad, Duration::from_secs(20)), Outcome::Error { .. }) {
+        return r(n, Status::Fail, "błędne zadanie nie zwróciło Error");
+    }
+    if !matches!(core.call_worker(Job::Ping, Duration::from_secs(10)), Outcome::Pong) {
+        return r(n, Status::Fail, "worker nie przeżył błędnego zadania");
+    }
+    r(n, Status::Pass, info)
+}
+
+fn ready(core: &Core) -> Option<String> {
+    if core.hw.sd_exe(&core.cfg.bin_dir).is_none() {
+        return Some(format!("brak sd.exe w {} (fetch-binaries.ps1)", core.cfg.bin_dir.display()));
+    }
+    if !core.list_models().iter().any(|m| m.kind == "checkpoint") {
+        return Some(format!("brak modeli w {}\\checkpoints", core.cfg.models_dir.display()));
+    }
+    None
+}
+
+fn smoke(core: &Core) -> TestResult {
+    let n = "2. Inferencja i referencje (smoke)";
+    if let Some(why) = ready(core) {
+        return r(n, Status::Skipped, why);
+    }
+    let base = GenRequest { prompt: "a red apple on a wooden table".into(), mode: Some("draft".into()), width: Some(256), height: Some(256), seed: Some(42), tags: vec!["selftest".into()], ..Default::default() };
+    let a = match core.generate(base.clone()) {
+        Ok(a) => a,
+        Err(e) => return r(n, Status::Fail, format!("text2img: {e}")),
+    };
+    let sd = match pixels_ok(&a.asset.image_path) {
+        Ok(sd) => sd,
+        Err(e) => return r(n, Status::Fail, format!("text2img: {e}")),
+    };
+    let with_ref = GenRequest { references: vec![RefImage { path: a.asset.image_path.clone(), mode: "img2img".into(), strength: 0.5 }], seed: Some(43), ..base };
+    let b = match core.generate(with_ref) {
+        Ok(b) => b,
+        Err(e) => return r(n, Status::Fail, format!("img2img: {e}")),
+    };
+    if let Err(e) = pixels_ok(&b.asset.image_path) {
+        return r(n, Status::Fail, format!("img2img: {e}"));
+    }
+    r(n, Status::Pass, format!("text2img {:.1}s, sd={sd:.1}, szybkość: {:?} it/s; img2img {:.1}s", a.secs, a.it_per_s, b.secs))
+}
+
+fn postprocess() -> TestResult {
+    r("3. Post-processing gier (PBR/tiling/alfa)", Status::Skipped, "Etap 2: jeszcze nie zaimplementowane")
+}
+
+fn mcp_loopback(core: &Core) -> TestResult {
+    let n = "4. MCP loopback";
+    let call = |id: u64, method: &str, params: serde_json::Value| mcp::handle(core, &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
+    let Some(init) = call(1, "initialize", json!({})) else { return r(n, Status::Fail, "brak odpowiedzi initialize") };
+    if init["result"]["serverInfo"]["name"] != "truchan" {
+        return r(n, Status::Fail, format!("zła odpowiedź initialize: {init}"));
+    }
+    let list = call(2, "tools/list", json!({})).unwrap();
+    let count = list["result"]["tools"].as_array().map_or(0, |a| a.len());
+    if count < 4 {
+        return r(n, Status::Fail, format!("tools/list zwróciło {count} narzędzi"));
+    }
+    let caps = call(3, "tools/call", json!({"name":"get_system_capabilities","arguments":{}})).unwrap();
+    if caps["result"]["isError"] != false {
+        return r(n, Status::Fail, format!("get_system_capabilities: {caps}"));
+    }
+    if ready(core).is_some() {
+        return r(n, Status::Skipped, format!("protokół OK ({count} narzędzi); generacja pominięta: {}", ready(core).unwrap()));
+    }
+    let g = call(4, "tools/call", json!({"name":"generate_asset","arguments":{"prompt":"a blue cube","mode":"draft","width":256,"height":256,"seed":7,"tags":["selftest-mcp"]}})).unwrap();
+    if g["result"]["isError"] != false {
+        return r(n, Status::Fail, format!("generate_asset: {g}"));
+    }
+    if core.search("blue cube", Some("selftest-mcp"), None, 5).is_empty() {
+        return r(n, Status::Fail, "asset nie trafił do manifestu");
+    }
+    r(n, Status::Pass, format!("{count} narzędzi, generacja i wpis w manifeście OK"))
+}
+
+/// CLI: wypisuje wyniki, zwraca kod wyjścia (1 gdy cokolwiek FAIL).
+pub fn run_cli(core: &Core) -> i32 {
+    let res = run_all(core);
+    for t in &res {
+        println!("[{:?}] {} - {}", t.status, t.name, t.detail);
+    }
+    i32::from(res.iter().any(|t| t.status == Status::Fail))
+}

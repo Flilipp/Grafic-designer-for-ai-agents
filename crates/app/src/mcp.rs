@@ -1,0 +1,196 @@
+//! Serwer MCP (JSON-RPC 2.0): stdio oraz HTTP (POST /mcp i legacy SSE: GET /sse + POST /messages).
+use crate::core::{Core, GenRequest};
+use base64::Engine;
+use serde_json::{json, Value};
+use std::sync::Arc;
+
+pub fn tools() -> Value {
+    let refs = json!({"type":"array","description":"Obrazy referencyjne (używany jest pierwszy)","items":{"type":"object",
+        "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style"]},"strength":{"type":"number","minimum":0,"maximum":1}},
+        "required":["path"]}});
+    json!([
+      {"name":"generate_asset","description":"Generuje obraz z promptu i opcjonalnych referencji. mode=auto zwraca szybki szkic (512px) z podpowiedzią kolejnego kroku; final = pełna rozdzielczość. Wywołanie trwa od sekund do minut.",
+       "inputSchema":{"type":"object","properties":{
+         "prompt":{"type":"string"},"negative":{"type":"string"},
+         "mode":{"type":"string","enum":["auto","draft","final"],"default":"auto"},
+         "style":{"type":"string","enum":["realistic","fantasy","texture","concept"]},
+         "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},
+         "model":{"type":"string","description":"nazwa z list_models"},"references":refs,
+         "tags":{"type":"array","items":{"type":"string"}},"parent_id":{"type":"string"}},
+         "required":["prompt"]}},
+      {"name":"search_existing_assets","description":"Szuka już wygenerowanych grafik w lokalnym manifeście (prompt, tagi, styl). Używaj przed generowaniem, żeby nie duplikować pracy.",
+       "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"tag":{"type":"string"},"style":{"type":"string"},"limit":{"type":"integer","default":20}}}},
+      {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
+      {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
+    ])
+}
+
+fn text(v: &Value, is_error: bool) -> Value {
+    json!({"content":[{"type":"text","text":serde_json::to_string_pretty(v).unwrap()}],"isError":is_error})
+}
+
+fn call_tool(core: &Core, name: &str, args: Value) -> Value {
+    match name {
+        "get_system_capabilities" => text(&core.capabilities(), false),
+        "list_models" => text(&json!(core.list_models()), false),
+        "search_existing_assets" => {
+            let g = |k: &str| args.get(k).and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            text(&json!(core.search(g("query").unwrap_or(""), g("tag"), g("style"), limit)), false)
+        }
+        "generate_asset" => match serde_json::from_value::<GenRequest>(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => match core.generate(req) {
+                Err(e) => text(&json!({"error": e}), true),
+                Ok(r) => {
+                    let mut out = text(&json!(r), false);
+                    // Miniatura w odpowiedzi: agent widzi wynik bez czytania pliku.
+                    if let Ok(b) = std::fs::read(&r.asset.thumb_path) {
+                        let data = base64::engine::general_purpose::STANDARD.encode(b);
+                        out["content"].as_array_mut().unwrap().push(json!({"type":"image","data":data,"mimeType":"image/png"}));
+                    }
+                    out
+                }
+            },
+        },
+        _ => text(&json!({"error": format!("nieznane narzędzie '{name}'")}), true),
+    }
+}
+
+/// Obsługa jednej wiadomości JSON-RPC. `None` dla powiadomień (bez odpowiedzi).
+pub fn handle(core: &Core, req: &Value) -> Option<Value> {
+    let id = req.get("id").cloned();
+    let method = req.get("method")?.as_str()?;
+    let reply = |r: Result<Value, (i32, String)>| {
+        let id = id.clone()?; // brak id = powiadomienie
+        Some(match r {
+            Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+            Err((code, message)) => json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message}}),
+        })
+    };
+    match method {
+        "initialize" => reply(Ok(json!({
+            "protocolVersion": req["params"]["protocolVersion"].as_str().unwrap_or("2025-03-26"),
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "truchan", "version": env!("CARGO_PKG_VERSION")}
+        }))),
+        "ping" => reply(Ok(json!({}))),
+        "tools/list" => reply(Ok(json!({"tools": tools()}))),
+        "tools/call" => {
+            let p = &req["params"];
+            let name = p["name"].as_str().unwrap_or("");
+            reply(Ok(call_tool(core, name, p.get("arguments").cloned().unwrap_or(json!({})))))
+        }
+        m if m.starts_with("notifications/") => None,
+        m => reply(Err((-32601, format!("nieznana metoda: {m}")))),
+    }
+}
+
+/// Transport stdio: jedna wiadomość JSON na linię.
+pub fn serve_stdio(core: Arc<Core>) {
+    use std::io::{BufRead, Write};
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Value>(&line) {
+            Ok(v) => handle(&core, &v),
+            Err(e) => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":e.to_string()}})),
+        };
+        if let Some(r) = resp {
+            let _ = writeln!(out, "{r}");
+            let _ = out.flush();
+        }
+    }
+}
+
+// ---------- HTTP ----------
+use axum::{
+    extract::{Query, State},
+    http::StatusCode,
+    response::{sse::Event, IntoResponse, Sse},
+    routing::{get, post},
+    Json, Router,
+};
+use std::{collections::HashMap, convert::Infallible, sync::Mutex};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedSender};
+use tokio_stream::{wrappers::UnboundedReceiverStream, StreamExt};
+
+struct Http {
+    core: Arc<Core>,
+    sessions: Mutex<HashMap<String, UnboundedSender<(String, String)>>>,
+    next: std::sync::atomic::AtomicU64,
+}
+
+async fn run_handle(core: Arc<Core>, v: Value) -> Option<Value> {
+    tokio::task::spawn_blocking(move || handle(&core, &v)).await.ok().flatten()
+}
+
+async fn post_mcp(State(s): State<Arc<Http>>, Json(v): Json<Value>) -> impl IntoResponse {
+    match run_handle(s.core.clone(), v).await {
+        Some(r) => Json(r).into_response(),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+async fn sse(State(s): State<Arc<Http>>) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+    let sid = s.next.fetch_add(1, std::sync::atomic::Ordering::SeqCst).to_string();
+    let (tx, rx) = unbounded_channel();
+    let _ = tx.send(("endpoint".into(), format!("/messages?sessionId={sid}")));
+    s.sessions.lock().unwrap().insert(sid, tx);
+    Sse::new(UnboundedReceiverStream::new(rx).map(|(e, d)| Ok(Event::default().event(e).data(d))))
+}
+
+async fn post_msg(State(s): State<Arc<Http>>, Query(q): Query<HashMap<String, String>>, Json(v): Json<Value>) -> StatusCode {
+    let Some(tx) = q.get("sessionId").and_then(|id| s.sessions.lock().unwrap().get(id).cloned()) else {
+        return StatusCode::NOT_FOUND;
+    };
+    let core = s.core.clone();
+    tokio::spawn(async move {
+        if let Some(r) = run_handle(core, v).await {
+            let _ = tx.send(("message".into(), r.to_string()));
+        }
+    });
+    StatusCode::ACCEPTED
+}
+
+/// Nasłuchuje wyłącznie na 127.0.0.1.
+pub async fn serve_http(core: Arc<Core>, port: u16) -> anyhow::Result<()> {
+    let st = Arc::new(Http { core, sessions: Default::default(), next: Default::default() });
+    let app = Router::new().route("/mcp", post(post_mcp)).route("/sse", get(sse)).route("/messages", post(post_msg)).with_state(st);
+    let l = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+    axum::serve(l, app).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    fn core() -> Core {
+        let dir = std::env::temp_dir().join("truchan-test-mcp");
+        Core::new(Config::default_for(&dir))
+    }
+
+    #[test]
+    fn initialize_list_and_unknown() {
+        let c = core();
+        let r = handle(&c, &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})).unwrap();
+        assert_eq!(r["result"]["serverInfo"]["name"], "truchan");
+        let r = handle(&c, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
+        let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["generate_asset", "search_existing_assets", "get_system_capabilities", "list_models"]);
+        assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
+        let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+    }
+
+    #[test]
+    fn generate_without_models_is_a_tool_error_not_a_crash() {
+        let c = core();
+        let r = handle(&c, &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"generate_asset","arguments":{"prompt":"x"}}})).unwrap();
+        assert_eq!(r["result"]["isError"], true);
+    }
+}

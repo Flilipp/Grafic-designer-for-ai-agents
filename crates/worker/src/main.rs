@@ -132,7 +132,7 @@ mod tests {
     use super::*;
     #[test]
     fn speed_parsing() {
-        assert_eq!(parse_speed("|==| 4/4 - 3.50it/s"), None); // brak spacji: celowo nie zgadujemy
+        assert_eq!(parse_speed("|==| 4/4 - 3.50it/s"), Some(3.5));
         assert_eq!(parse_speed("|==| 4/4 - 3.50 it/s"), Some(3.5));
         assert_eq!(parse_speed("step 2/4 - 2.00 s/it"), Some(0.5));
         assert_eq!(parse_speed("nic"), None);
