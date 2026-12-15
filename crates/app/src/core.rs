@@ -279,6 +279,8 @@ pub struct GenReply {
     pub secs: f32,
     pub warnings: Vec<String>,
     pub next_step: Option<String>,
+    /// "server" (model w pamięci) albo "cli" (+ powód powrotu do sd-cli)
+    pub engine: String,
 }
 
 pub struct Core {
@@ -321,9 +323,16 @@ fn builtin_styles() -> Vec<StylePreset> {
     .to_vec()
 }
 
+/// Windows: ścieżki bez rozróżniania wielkości liter i separatorów (`D:\Gotuje` == `d:/gotuje`).
+fn is_strictly_under(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let (p, r) = (norm(path), norm(root));
+    p.len() > r.len() && p.starts_with(&r) && p.as_bytes()[r.len()] == b'\\'
+}
+
 struct Store {
     items: Vec<Asset>,
-    mtime: Option<std::time::SystemTime>,
+    stamp: Option<(std::time::SystemTime, u64)>,
 }
 
 /// Blokada między procesami: plik tworzony atomowo (`create_new`). Zapomniana blokada starsza niż 30 s jest usuwana.
@@ -335,7 +344,8 @@ impl FileLock {
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
                 Ok(_) => return Ok(FileLock(path.to_path_buf())),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                // Windows zwraca "odmowa dostępu" (5), gdy plik jest świeżo usunięty przez inny proces (usuwanie oczekuje): to też ponawiamy
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::AlreadyExists | std::io::ErrorKind::PermissionDenied) => {
                     let stale = std::fs::metadata(path).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d > Duration::from_secs(30));
                     if stale {
                         let _ = std::fs::remove_file(path);
@@ -364,7 +374,7 @@ impl Core {
             worker: Mutex::new(Worker { exe: cfg.worker_exe.clone(), child: None, next_id: 0 }),
             cfg,
             hw,
-            manifest: Mutex::new(Store { items: Vec::new(), mtime: None }),
+            manifest: Mutex::new(Store { items: Vec::new(), stamp: None }),
             pending: AtomicUsize::new(0),
             counter: AtomicU64::new(0),
         };
@@ -378,13 +388,15 @@ impl Core {
 
     /// Wczytuje manifest z dysku, jeśli zmienił go inny proces (GUI, agent przez stdio, serwer HTTP).
     /// Uszkodzony plik jest kopiowany obok, a nie nadpisywany pustą listą.
-    fn sync(&self, st: &mut Store) {
+    /// `force`: czytaj zawsze (przy zapisie), bo czas modyfikacji ma ziarno zegara systemowego i dwa zapisy
+    /// w tym samym tiku wyglądają jak brak zmiany.
+    fn sync(&self, st: &mut Store, force: bool) {
         let p = self.manifest_path();
-        let mt = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-        if mt == st.mtime {
+        let stamp = std::fs::metadata(&p).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+        if !force && stamp == st.stamp {
             return;
         }
-        st.mtime = mt;
+        st.stamp = stamp;
         match std::fs::read_to_string(&p) {
             Err(_) => st.items.clear(), // brak pliku = pusta biblioteka
             Ok(txt) => match serde_json::from_str::<Vec<Asset>>(&txt) {
@@ -401,7 +413,7 @@ impl Core {
 
     fn read<R>(&self, f: impl FnOnce(&[Asset]) -> R) -> R {
         let mut st = self.manifest.lock().unwrap();
-        self.sync(&mut st);
+        self.sync(&mut st, false);
         f(&st.items)
     }
 
@@ -410,12 +422,21 @@ impl Core {
         std::fs::create_dir_all(&self.cfg.data_dir).map_err(|e| e.to_string())?;
         let _lock = FileLock::acquire(&self.cfg.data_dir.join("manifest.lock"))?;
         let mut st = self.manifest.lock().unwrap();
-        self.sync(&mut st);
+        self.sync(&mut st, true);
         let r = f(&mut st.items)?;
         let tmp = self.cfg.data_dir.join("manifest.json.tmp");
         std::fs::write(&tmp, serde_json::to_string_pretty(&st.items).unwrap()).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, self.manifest_path()).map_err(|e| e.to_string())?;
-        st.mtime = std::fs::metadata(self.manifest_path()).and_then(|m| m.modified()).ok();
+        // rename może chwilowo dostać "odmowę dostępu", gdy inny proces właśnie czyta albo skanuje plik
+        let mut renamed = std::fs::rename(&tmp, self.manifest_path());
+        for _ in 0..50 {
+            if renamed.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            renamed = std::fs::rename(&tmp, self.manifest_path());
+        }
+        renamed.map_err(|e| e.to_string())?;
+        st.stamp = std::fs::metadata(self.manifest_path()).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
         Ok(r)
     }
 
@@ -470,6 +491,7 @@ impl Core {
             "sd_exe": self.hw.sd_exe(&self.cfg.bin_dir).map(|p| p.to_string_lossy().into_owned()),
             "worker_exe_exists": self.cfg.worker_exe.is_file(),
             "model3d_ready": self.model3d_ready(),
+            "sd_server": { "enabled": self.cfg.use_sd_server, "available": self.sd_server_available(), "idle_unload_secs": self.cfg.sd_server_idle_secs },
             "queue_pending": self.pending.load(Ordering::SeqCst),
             "assets_in_manifest": self.read(|m| m.len()),
             "models": { "checkpoints": count("checkpoint"), "loras": count("lora") },
@@ -507,7 +529,7 @@ impl Core {
         })?;
         let root = self.cfg.data_dir.join("assets");
         if let Some(dir) = Path::new(&a.image_path).parent() {
-            if dir.starts_with(&root) && dir != root {
+            if is_strictly_under(dir, &root) {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
@@ -655,7 +677,12 @@ impl Core {
             ..src
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
-        Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None })
+        Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None, engine: "cli".into() })
+    }
+
+    /// Czy obok sd-cli leży sd-server (wszystkie warianty z wydania go zawierają).
+    pub fn sd_server_available(&self) -> bool {
+        self.hw.sd_exe(&self.cfg.bin_dir).is_some_and(|p| p.with_file_name("sd-server.exe").is_file())
     }
 
     fn model3d_paths(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -880,13 +907,15 @@ impl Core {
             control_image: control.as_ref().map(|c| c.1.clone()),
             control_strength: control.as_ref().map_or(0.0, |c| c.2),
             control_type: control.as_ref().and_then(|c| c.3.clone()),
+            use_server: self.cfg.use_sd_server,
+            server_idle_secs: self.cfg.sd_server_idle_secs,
             hires_scale: req.hires_scale,
             hires_strength: req.hires_strength.unwrap_or(0.4).clamp(0.05, 1.0),
             tileable: req.tileable.unwrap_or_else(|| req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture"))),
             ..Default::default()
         });
-        let (secs, it_per_s) = match self.call_worker(job, Duration::from_secs(960)) {
-            Outcome::Done { secs, it_per_s, .. } => (secs, it_per_s),
+        let (secs, it_per_s, engine) = match self.call_worker(job, Duration::from_secs(960)) {
+            Outcome::Done { secs, it_per_s, engine, .. } => (secs, it_per_s, engine),
             Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
             _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
@@ -924,7 +953,7 @@ impl Core {
                 asset.id
             )
         });
-        Ok(GenReply { asset, it_per_s, secs, warnings, next_step })
+        Ok(GenReply { asset, it_per_s, secs, warnings, next_step, engine })
     }
 }
 
@@ -961,6 +990,16 @@ mod tests {
         assert_eq!(a.assets().len(), 80);
         assert_eq!(b.assets().len(), 80, "drugi proces widzi zapisy pierwszego");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn windows_path_comparison_ignores_case_and_separators() {
+        let root = Path::new(r"D:\gotuje\proj\data\assets");
+        assert!(is_strictly_under(Path::new(r"D:\Gotuje\proj\data\assets\a1"), root));
+        assert!(is_strictly_under(Path::new("d:/gotuje/proj/data/assets/a1"), root));
+        assert!(!is_strictly_under(root, root), "sam katalog główny nie jest 'pod' sobą");
+        assert!(!is_strictly_under(Path::new(r"D:\gotuje\proj\data\assets2\a1"), root), "prefiks nazwy to nie podkatalog");
+        assert!(!is_strictly_under(Path::new(r"D:\inne\a1"), root));
     }
 
     #[test]

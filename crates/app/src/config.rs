@@ -11,6 +11,20 @@ pub struct Config {
     /// venv z CUDA, klon TripoSR i skrypt (setup-3d.ps1)
     #[serde(default = "default_3d")]
     pub three_d_dir: PathBuf,
+    /// sd-server: model ładowany raz zamiast przy każdym obrazie (fallback do sd-cli przy awarii)
+    #[serde(default = "default_true")]
+    pub use_sd_server: bool,
+    /// po tylu sekundach bezczynności serwer zwalnia wagi z VRAM/RAM
+    #[serde(default = "default_idle")]
+    pub sd_server_idle_secs: u32,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_idle() -> u32 {
+    300
 }
 
 fn default_3d() -> PathBuf {
@@ -34,6 +48,8 @@ impl Config {
             http_port: 8765,
             worker_exe: home.join("truchan-worker.exe"),
             three_d_dir: home.join("3d"),
+            use_sd_server: true,
+            sd_server_idle_secs: 300,
         }
     }
 

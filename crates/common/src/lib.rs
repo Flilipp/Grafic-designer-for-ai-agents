@@ -30,6 +30,10 @@ pub struct GenJob {
     /// --hires: drugi przebieg w większej rozdzielczości (zachowuje kompozycję szkicu)
     pub hires_scale: Option<f32>,
     pub hires_strength: f32,
+    /// używaj działającego sd-server (model ładowany raz) zamiast uruchamiać sd-cli przy każdym obrazie
+    pub use_server: bool,
+    /// po tylu sekundach bezczynności serwer zwalnia wagi z VRAM/RAM (proces zostaje)
+    pub server_idle_secs: u32,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -78,7 +82,8 @@ pub struct Request {
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Outcome {
     Pong,
-    Done { out_path: String, secs: f32, it_per_s: Option<f32> },
+    /// engine: "server" (sd-server, model w pamięci) albo "cli" (+ powód powrotu do sd-cli)
+    Done { out_path: String, secs: f32, it_per_s: Option<f32>, #[serde(default)] engine: String },
     /// stats = JSON z linii `RESULT ...` skryptu 3D
     Mesh { out_dir: String, stats: String, secs: f32 },
     /// kind: oom | timeout | sd_failed | no_output | panic | protocol

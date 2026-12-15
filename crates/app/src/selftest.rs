@@ -95,7 +95,11 @@ fn smoke(core: &Core) -> TestResult {
     if let Err(e) = pixels_ok(&b.asset.image_path) {
         return r(n, Status::Fail, format!("img2img: {e}"));
     }
-    r(n, Status::Pass, format!("text2img {:.1}s, sd={sd:.1}, szybkość: {:?} it/s; img2img {:.1}s", a.secs, a.it_per_s, b.secs))
+    // Przy włączonym sd-server oba obrazy muszą pójść przez serwer: ciche wracanie do sd-cli ukryłoby awarię.
+    if core.cfg.use_sd_server && core.sd_server_available() && !(a.engine == "server" && b.engine == "server") {
+        return r(n, Status::Fail, format!("sd-server nie został użyty: text2img [{}], img2img [{}]", a.engine, b.engine));
+    }
+    r(n, Status::Pass, format!("text2img {:.1}s [{}], img2img {:.1}s [{}], sd={sd:.1}, it/s: {:?}", a.secs, a.engine, b.secs, b.engine, a.it_per_s))
 }
 
 fn postprocess() -> TestResult {

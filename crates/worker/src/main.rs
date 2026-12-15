@@ -1,5 +1,7 @@
 //! Proces roboczy: wykonuje zadania GPU/CPU. Crash lub OOM sd.exe kończy się komunikatem Error,
 //! a nie śmiercią aplikacji. Protokół: JSON lines na stdin/stdout.
+mod server;
+
 use common::*;
 use std::io::{BufRead, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -7,6 +9,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn main() {
+    let mut pool = server::Pool::default();
     let mut out = std::io::stdout().lock();
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };
@@ -16,7 +19,7 @@ fn main() {
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(r) => {
                 let id = r.id;
-                let outcome = std::panic::catch_unwind(|| run(r.job)).unwrap_or_else(|_| Outcome::Error {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(r.job, &mut pool))).unwrap_or_else(|_| Outcome::Error {
                     kind: "panic".into(),
                     message: "panika w workerze".into(),
                 });
@@ -27,14 +30,22 @@ fn main() {
         let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap());
         let _ = out.flush();
     }
+    pool.stop(); // app zamknęła potok: serwer nie ma zostać po workerze
 }
 
-fn run(job: Job) -> Outcome {
+fn run(job: Job, pool: &mut server::Pool) -> Outcome {
     match job {
         Job::Ping => Outcome::Pong,
-        Job::Gen(g) => gen(g),
-        Job::Upscale(u) => upscale(u),
-        Job::Mesh3d(m) => mesh3d(m),
+        Job::Gen(g) => gen(g, pool),
+        // upscale i TripoSR potrzebują VRAM: serwer trzymający model musi go oddać
+        Job::Upscale(u) => {
+            pool.stop();
+            upscale(u)
+        }
+        Job::Mesh3d(m) => {
+            pool.stop();
+            mesh3d(m)
+        }
     }
 }
 
@@ -42,7 +53,7 @@ fn err(kind: &str, message: String) -> Outcome {
     Outcome::Error { kind: kind.into(), message }
 }
 
-fn gen(g: GenJob) -> Outcome {
+fn gen(g: GenJob, pool: &mut server::Pool) -> Outcome {
     if !std::path::Path::new(&g.sd_exe).is_file() {
         return err("sd_failed", format!("brak pliku sd: {} (uruchom fetch-binaries.ps1)", g.sd_exe));
     }
@@ -50,6 +61,16 @@ fn gen(g: GenJob) -> Outcome {
         let _ = std::fs::create_dir_all(dir);
     }
     let _ = std::fs::remove_file(&g.out_path);
+
+    // Najpierw działający serwer (model w pamięci). Każda jego awaria kończy się powrotem do sd-cli.
+    let mut fallback_reason = String::new();
+    if g.use_server {
+        match pool.generate(&g) {
+            Ok(secs) => return Outcome::Done { out_path: g.out_path.clone(), secs, it_per_s: None, engine: "server".into() },
+            Err(e) if e.starts_with("timeout:") => return err("timeout", e),
+            Err(e) => fallback_reason = e.lines().next().unwrap_or("").to_string(),
+        }
+    }
 
     let mut cmd = Command::new(&g.sd_exe);
     cmd.args(&g.model_args).args(&g.profile_args).args([
@@ -76,7 +97,13 @@ fn gen(g: GenJob) -> Outcome {
             cmd.args(["--control-type", t]);
         }
     }
-    exec(cmd, &g.out_path, g.timeout_secs)
+    match exec(cmd, &g.out_path, g.timeout_secs) {
+        Outcome::Done { out_path, secs, it_per_s, .. } => {
+            let engine = if fallback_reason.is_empty() { "cli".to_string() } else { format!("cli (serwer: {fallback_reason})") };
+            Outcome::Done { out_path, secs, it_per_s, engine }
+        }
+        other => other,
+    }
 }
 
 fn upscale(u: UpscaleJob) -> Outcome {
@@ -92,7 +119,7 @@ fn upscale(u: UpscaleJob) -> Outcome {
 /// Uruchamia proces z limitem czasu. Crash/OOM/timeout zwraca Error, worker żyje dalej.
 fn exec(cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
     match exec_raw(cmd, out_path, timeout_secs) {
-        Ok((log, secs)) => Outcome::Done { out_path: out_path.to_string(), secs, it_per_s: parse_speed(&log) },
+        Ok((log, secs)) => Outcome::Done { out_path: out_path.to_string(), secs, it_per_s: parse_speed(&log), engine: "cli".into() },
         Err(e) => e,
     }
 }

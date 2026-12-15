@@ -28,6 +28,15 @@ Przetestowane na RTX 5070 Ti: `flux1-schnell-Q4_K_S.gguf` (city96/FLUX.1-schnell
 `ae.safetensors` z oficjalnego repo BFL wymaga logowania (401); działa publiczna kopia `Comfy-Org/Lumina_Image_2.0_Repackaged/split_files/vae/ae.safetensors`.
 Upscale: `models\upscale\RealESRGAN_x4plus.pth` (github.com/xinntao/Real-ESRGAN, release v0.1.0).
 
+## Serwer sd (model ładowany raz)
+Generowanie idzie przez działający `sd-server` zamiast uruchamiania `sd-cli` przy każdym obrazie. Pierwszy obraz ładuje model (około 15 s), kolejne trwają 1-2 s (szkic FLUX 512 px). Wynik jest piksel w piksel taki sam jak z `sd-cli` dla tego samego seeda.
+- Serwer słucha tylko na 127.0.0.1 z losowym kluczem API (plik tymczasowy, kasowany po starcie). Log: `%TEMP%\truchan-sd-server.log`.
+- Zmiana modelu, kafelkowania (`tileable`) albo ControlNet restartuje serwer (ładowanie od nowa); `hires`, img2img i zwykłe zmiany promptu nie.
+- Serwer trzyma w VRAM około 14 GB (FLUX Q4 + T5 fp16). Po `sd_server_idle_secs` bezczynności (domyślnie 300) zwalnia wagi (proces zostaje, VRAM wraca do ~2 GB), a następny obraz ładuje je z powrotem. `upscale_asset` i `generate_model_3d` zatrzymują serwer przed startem, żeby mieć VRAM.
+- Dwa procesy aplikacji (GUI i agent) używają jednego serwera, jeśli konfiguracja modelu jest ta sama, więc model nie ładuje się do VRAM dwa razy. Przy różnych modelach każdy proces ma własny serwer i na 16 GB może zabraknąć pamięci.
+- Gdy serwer nie wystartuje albo zawiedzie, aplikacja wraca do `sd-cli`; odpowiedź ma wtedy `engine: "cli (serwer: powód)"`. Wyłączenie: `"use_sd_server": false` w `config.json` obok exe.
+- Opcje w `config.json`: `use_sd_server` (domyślnie `true`), `sd_server_idle_secs` (domyślnie `300`).
+
 ## Modele 3D
 `generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
 Środowisko instaluje `setup-3d.ps1` (venv z PyTorch CUDA 12.8, klon TripoSR, wagi; około 6 GB, bez admina). Wersja `transformers` jest przypięta do 4.46.3, bo nowsze zmieniają nazwy warstw ViT i wagi się nie ładują.
