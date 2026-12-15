@@ -1,0 +1,140 @@
+//! Proces roboczy: wykonuje zadania GPU/CPU. Crash lub OOM sd.exe kończy się komunikatem Error,
+//! a nie śmiercią aplikacji. Protokół: JSON lines na stdin/stdout.
+use common::*;
+use std::io::{BufRead, Read, Write};
+use std::os::windows::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+fn main() {
+    let mut out = std::io::stdout().lock();
+    for line in std::io::stdin().lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let resp = match serde_json::from_str::<Request>(&line) {
+            Ok(r) => {
+                let id = r.id;
+                let outcome = std::panic::catch_unwind(|| run(r.job)).unwrap_or_else(|_| Outcome::Error {
+                    kind: "panic".into(),
+                    message: "panika w workerze".into(),
+                });
+                Response { id, outcome }
+            }
+            Err(e) => Response { id: 0, outcome: Outcome::Error { kind: "protocol".into(), message: e.to_string() } },
+        };
+        let _ = writeln!(out, "{}", serde_json::to_string(&resp).unwrap());
+        let _ = out.flush();
+    }
+}
+
+fn run(job: Job) -> Outcome {
+    match job {
+        Job::Ping => Outcome::Pong,
+        Job::Gen(g) => gen(g),
+    }
+}
+
+fn err(kind: &str, message: String) -> Outcome {
+    Outcome::Error { kind: kind.into(), message }
+}
+
+fn gen(g: GenJob) -> Outcome {
+    if !std::path::Path::new(&g.sd_exe).is_file() {
+        return err("sd_failed", format!("brak pliku sd: {} (uruchom fetch-binaries.ps1)", g.sd_exe));
+    }
+    if let Some(dir) = std::path::Path::new(&g.out_path).parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::remove_file(&g.out_path);
+
+    let mut cmd = Command::new(&g.sd_exe);
+    cmd.args(&g.model_args).args(&g.profile_args).args([
+        "-p", &g.prompt, "-n", &g.negative,
+        "-W", &g.width.to_string(), "-H", &g.height.to_string(),
+        "--steps", &g.steps.to_string(), "--cfg-scale", &g.cfg.to_string(),
+        "-s", &g.seed.to_string(), "-o", &g.out_path,
+    ]);
+    if let Some(i) = &g.init_image {
+        cmd.args(["-i", i, "--strength", &g.strength.to_string()]);
+    }
+    if let Some(d) = &g.lora_dir {
+        cmd.args(["--lora-model-dir", d]);
+    }
+    // CREATE_NO_WINDOW
+    cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+
+    let start = Instant::now();
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => return err("sd_failed", format!("nie można uruchomić sd: {e}")),
+    };
+    // Drenaż potoków w wątkach, inaczej sd potrafi zablokować się na pełnym buforze.
+    let drain = |mut r: Box<dyn Read + Send>| {
+        std::thread::spawn(move || {
+            let mut b = Vec::new();
+            let _ = r.read_to_end(&mut b);
+            String::from_utf8_lossy(&b).into_owned()
+        })
+    };
+    let t_out = drain(Box::new(child.stdout.take().unwrap()));
+    let t_err = drain(Box::new(child.stderr.take().unwrap()));
+
+    let deadline = start + Duration::from_secs(g.timeout_secs.max(1));
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => break s,
+            Ok(None) if Instant::now() > deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return err("timeout", format!("sd przekroczył {} s i został zabity", g.timeout_secs));
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => return err("sd_failed", e.to_string()),
+        }
+    };
+    let log = format!("{}\n{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
+    let secs = start.elapsed().as_secs_f32();
+
+    if !status.success() || !std::path::Path::new(&g.out_path).is_file() {
+        let low = log.to_lowercase();
+        let kind = if low.contains("out of memory") || low.contains("failed to allocate") || low.contains("memoryallocation") {
+            "oom"
+        } else if status.success() {
+            "no_output"
+        } else {
+            "sd_failed"
+        };
+        let tail: Vec<&str> = log.lines().rev().filter(|l| !l.trim().is_empty()).take(12).collect();
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
+        return err(kind, format!("sd zakończył z kodem {:?}\n{tail}", status.code()));
+    }
+    Outcome::Done { out_path: g.out_path, secs, it_per_s: parse_speed(&log) }
+}
+
+/// Ostatni "X it/s" lub "X s/it" z paska postępu (segmenty rozdzielone \r lub \n).
+fn parse_speed(log: &str) -> Option<f32> {
+    log.split(['\r', '\n']).rev().find_map(|seg| {
+        if let Some(i) = seg.rfind("it/s") {
+            seg[..i].split_whitespace().last()?.parse::<f32>().ok()
+        } else if let Some(i) = seg.rfind("s/it") {
+            let v: f32 = seg[..i].split_whitespace().last()?.parse().ok()?;
+            (v > 0.0).then(|| 1.0 / v)
+        } else {
+            None
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn speed_parsing() {
+        assert_eq!(parse_speed("|==| 4/4 - 3.50it/s"), None); // brak spacji: celowo nie zgadujemy
+        assert_eq!(parse_speed("|==| 4/4 - 3.50 it/s"), Some(3.5));
+        assert_eq!(parse_speed("step 2/4 - 2.00 s/it"), Some(0.5));
+        assert_eq!(parse_speed("nic"), None);
+    }
+}
