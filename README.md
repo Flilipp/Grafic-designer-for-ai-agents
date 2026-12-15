@@ -24,6 +24,10 @@ Wrzuć pliki do `dist\models\`:
 Modele destylowane (nazwa zawiera `schnell`, `turbo`, `lightning`, `lcm`, `hyper`) dostają 4 kroki i cfg 1.0.
 Sprawdź licencję modelu przed użyciem komercyjnym.
 
+Przetestowane na RTX 5070 Ti: `flux1-schnell-Q4_K_S.gguf` (city96/FLUX.1-schnell-gguf), `clip_l` i `t5xxl_fp16` (comfyanonymous/flux_text_encoders), `ae.safetensors`.
+`ae.safetensors` z oficjalnego repo BFL wymaga logowania (401); działa publiczna kopia `Comfy-Org/Lumina_Image_2.0_Repackaged/split_files/vae/ae.safetensors`.
+Upscale: `models\upscale\RealESRGAN_x4plus.pth` (github.com/xinntao/Real-ESRGAN, release v0.1.0).
+
 ## Klient MCP
 stdio (np. Claude Code):
 ```json
@@ -35,7 +39,8 @@ Narzędzia: `generate_asset`, `search_existing_assets`, `get_system_capabilities
 `generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
 ## Stan i ograniczenia
-- Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, testy 1, 2 i 4.
-- Brak (Etap 2): `upscale_asset`, `process_game_asset` (PBR, tiling, alfa), ControlNet, presety stylu zapisywane przez użytkownika.
+- Jest: wykrywanie sprzętu, worker, generacja (text2img, img2img), manifest, MCP, GUI, upscale ESRGAN, PBR/seamless/alfa, presety stylu. Testy 1-4 przechodzą na RTX 5070 Ti z FLUX schnell.
+- ControlNet jest podpięty, ale nietestowany; obraz sterujący musi być gotową mapą krawędzi/głębi (sd-cli nie ma preprocessingu).
+- Alfa działa dla jednolitego tła (flood fill), nie dla złożonych scen.
 - IP-Adapter nie jest wspierany przez sd.cpp: tryb `style` to img2img o niskiej sile. Używany jest tylko pierwszy obraz referencyjny.
 - GUI zamyka konsolę przy starcie, więc przy dwukliku okno konsoli mignie.
