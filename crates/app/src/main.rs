@@ -3,6 +3,7 @@ mod core;
 mod gui;
 mod hw;
 mod mcp;
+mod postprocess;
 mod selftest;
 
 use std::sync::Arc;

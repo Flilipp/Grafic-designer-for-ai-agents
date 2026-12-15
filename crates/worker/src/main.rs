@@ -33,6 +33,7 @@ fn run(job: Job) -> Outcome {
     match job {
         Job::Ping => Outcome::Pong,
         Job::Gen(g) => gen(g),
+        Job::Upscale(u) => upscale(u),
     }
 }
 
@@ -62,15 +63,36 @@ fn gen(g: GenJob) -> Outcome {
     if let Some(d) = &g.lora_dir {
         cmd.args(["--lora-model-dir", d]);
     }
+    if let (Some(cn), Some(ci)) = (&g.control_net, &g.control_image) {
+        cmd.args(["--control-net", cn, "--control-image", ci, "--control-strength", &g.control_strength.to_string()]);
+        if let Some(t) = &g.control_type {
+            cmd.args(["--control-type", t]);
+        }
+    }
+    exec(cmd, &g.out_path, g.timeout_secs)
+}
+
+fn upscale(u: UpscaleJob) -> Outcome {
+    if !std::path::Path::new(&u.sd_exe).is_file() {
+        return err("sd_failed", format!("brak {} (uruchom fetch-binaries.ps1)", u.sd_exe));
+    }
+    let _ = std::fs::remove_file(&u.output);
+    let mut cmd = Command::new(&u.sd_exe);
+    cmd.args(["-M", "upscale", "--upscale-model", &u.model_path, "-i", &u.input, "-o", &u.output, "--upscale-repeats", &u.repeats.to_string()]);
+    exec(cmd, &u.output, u.timeout_secs)
+}
+
+/// Uruchamia proces z limitem czasu. Crash/OOM/timeout zwraca Error, worker żyje dalej.
+fn exec(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Outcome {
     // CREATE_NO_WINDOW
     cmd.creation_flags(0x0800_0000).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let start = Instant::now();
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return err("sd_failed", format!("nie można uruchomić sd: {e}")),
+        Err(e) => return err("sd_failed", format!("nie można uruchomić procesu: {e}")),
     };
-    // Drenaż potoków w wątkach, inaczej sd potrafi zablokować się na pełnym buforze.
+    // Drenaż potoków w wątkach, inaczej proces potrafi zablokować się na pełnym buforze.
     let drain = |mut r: Box<dyn Read + Send>| {
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -81,23 +103,24 @@ fn gen(g: GenJob) -> Outcome {
     let t_out = drain(Box::new(child.stdout.take().unwrap()));
     let t_err = drain(Box::new(child.stderr.take().unwrap()));
 
-    let deadline = start + Duration::from_secs(g.timeout_secs.max(1));
+    let deadline = start + Duration::from_secs(timeout_secs.max(1));
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
             Ok(None) if Instant::now() > deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return err("timeout", format!("sd przekroczył {} s i został zabity", g.timeout_secs));
+                return err("timeout", format!("proces przekroczył {timeout_secs} s i został zabity"));
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(e) => return err("sd_failed", e.to_string()),
         }
     };
-    let log = format!("{}\n{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
+    let log = format!("{}
+{}", t_out.join().unwrap_or_default(), t_err.join().unwrap_or_default());
     let secs = start.elapsed().as_secs_f32();
 
-    if !status.success() || !std::path::Path::new(&g.out_path).is_file() {
+    if !status.success() || !std::path::Path::new(out_path).is_file() {
         let low = log.to_lowercase();
         let kind = if low.contains("out of memory") || low.contains("failed to allocate") || low.contains("memoryallocation") {
             "oom"
@@ -107,10 +130,12 @@ fn gen(g: GenJob) -> Outcome {
             "sd_failed"
         };
         let tail: Vec<&str> = log.lines().rev().filter(|l| !l.trim().is_empty()).take(12).collect();
-        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("\n");
-        return err(kind, format!("sd zakończył z kodem {:?}\n{tail}", status.code()));
+        let tail = tail.into_iter().rev().collect::<Vec<_>>().join("
+");
+        return err(kind, format!("proces zakończył z kodem {:?}
+{tail}", status.code()));
     }
-    Outcome::Done { out_path: g.out_path, secs, it_per_s: parse_speed(&log) }
+    Outcome::Done { out_path: out_path.to_string(), secs, it_per_s: parse_speed(&log) }
 }
 
 /// Ostatni "X it/s" lub "X s/it" z paska postępu (segmenty rozdzielone \r lub \n).

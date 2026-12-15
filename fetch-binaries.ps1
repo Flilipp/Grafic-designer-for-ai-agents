@@ -1,6 +1,6 @@
 # Pobiera gotowe binarki stable-diffusion.cpp (CUDA 12, Vulkan, CPU) do dist\bin. Pyta o zgodę przed pobraniem.
 # -ListOnly: tylko pokazuje, co by pobrał.
-param([switch]$ListOnly)
+param([switch]$ListOnly, [switch]$Yes)
 $ErrorActionPreference = 'Stop'
 $rel = Invoke-RestMethod 'https://api.github.com/repos/leejet/stable-diffusion.cpp/releases/latest' -Headers @{ 'User-Agent' = 'truchan-setup' }
 Write-Host "Wydanie: $($rel.tag_name)"
@@ -18,7 +18,7 @@ $cudart = $rel.assets | Where-Object { $_.name -match 'cudart.*(cu12|cuda12)' } 
 if ($cudart) { Write-Host "cudart     $($cudart.name)" }
 Write-Host "`nWszystkie pliki wydania:"; $rel.assets.name
 if ($ListOnly -or -not $pick.Count) { return }
-if ((Read-Host "Pobrać powyższe pliki z github.com do dist\bin? (t/N)") -ne 't') { return }
+if (-not $Yes -and (Read-Host "Pobrać powyższe pliki z github.com do dist\bin? (t/N)") -ne "t") { return }
 $bin = Join-Path $PSScriptRoot 'dist\bin'
 foreach ($k in $pick.Keys) {
   $zip = Join-Path $env:TEMP $pick[$k].name
@@ -30,4 +30,8 @@ if ($cudart -and $pick['sd-cuda']) {
   Invoke-WebRequest $cudart.browser_download_url -OutFile $zip
   Expand-Archive $zip (Join-Path $bin 'sd-cuda') -Force
 }
+# Model ESRGAN dla upscale_asset (sd -M upscale), ok. 64 MB
+$up = Join-Path $PSScriptRoot 'dist\models\upscale'
+New-Item -ItemType Directory -Force $up | Out-Null
+Invoke-WebRequest 'https://github.com/xinntao/Real-ESRGAN/releases/download/v0.1.0/RealESRGAN_x4plus.pth' -OutFile (Join-Path $up 'RealESRGAN_x4plus.pth')
 Write-Host "Gotowe. Sprawdź: dist\bin\sd-cuda\sd.exe --help"

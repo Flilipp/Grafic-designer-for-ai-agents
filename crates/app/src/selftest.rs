@@ -93,7 +93,31 @@ fn smoke(core: &Core) -> TestResult {
 }
 
 fn postprocess() -> TestResult {
-    r("3. Post-processing gier (PBR/tiling/alfa)", Status::Skipped, "Etap 2: jeszcze nie zaimplementowane")
+    use crate::postprocess as pp;
+    use image::{Rgb, RgbImage};
+    let n = "3. Post-processing gier (PBR/tiling/alfa)";
+    // Obraz testowy ze szwem: gradient poziomy 0..255 (lewa i prawa krawędź skrajnie różne).
+    let img = RgbImage::from_fn(128, 128, |x, y| Rgb([(x * 255 / 127) as u8, ((x * 3 + y * 7) % 64) as u8, 128]));
+    let (before, after) = (pp::seam_error(&img), pp::seam_error(&pp::seamless(&img)));
+    if after > 12.0 || after >= before / 3.0 {
+        return r(n, Status::Fail, format!("kafelkowanie: szew przed={before:.1} po={after:.1}"));
+    }
+    let h = pp::height_map(&img);
+    let (nm, rm) = (pp::normal_map(&h, 2.0), pp::roughness_map(&img));
+    if nm.dimensions() != img.dimensions() || rm.dimensions() != img.dimensions() || h.dimensions() != img.dimensions() {
+        return r(n, Status::Fail, "mapy PBR mają zły rozmiar");
+    }
+    let mut sprite = RgbImage::from_pixel(64, 64, Rgb([255, 255, 255]));
+    for y in 16..48 {
+        for x in 16..48 {
+            sprite.put_pixel(x, y, Rgb([200, 30, 30]));
+        }
+    }
+    let a = pp::remove_background(&sprite, 30.0);
+    if a.get_pixel(0, 0).0[3] != 0 || a.get_pixel(32, 32).0[3] != 255 {
+        return r(n, Status::Fail, "kanał alfa: tło nie jest przezroczyste albo obiekt jest");
+    }
+    r(n, Status::Pass, format!("szew {before:.1} -> {after:.1}, mapy PBR i alfa OK"))
 }
 
 fn mcp_loopback(core: &Core) -> TestResult {
@@ -105,7 +129,7 @@ fn mcp_loopback(core: &Core) -> TestResult {
     }
     let list = call(2, "tools/list", json!({})).unwrap();
     let count = list["result"]["tools"].as_array().map_or(0, |a| a.len());
-    if count < 4 {
+    if count < 7 {
         return r(n, Status::Fail, format!("tools/list zwróciło {count} narzędzi"));
     }
     let caps = call(3, "tools/call", json!({"name":"get_system_capabilities","arguments":{}})).unwrap();

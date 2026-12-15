@@ -163,12 +163,36 @@ pub struct Core {
     counter: AtomicU64,
 }
 
-const STYLES: &[(&str, &str, &str)] = &[
-    ("realistic", "photorealistic, highly detailed, natural lighting, sharp focus", "cartoon, painting, lowres, blurry, watermark, text"),
-    ("fantasy", "fantasy art, epic, painterly, dramatic lighting, highly detailed", "lowres, blurry, watermark, text, photo"),
-    ("texture", "seamless texture, flat even lighting, top-down view, high detail material", "perspective, shadows, objects, text, border, vignette"),
-    ("concept", "game concept art, clean silhouette, detailed, professional illustration", "lowres, blurry, watermark, text"),
-];
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct LoraRef {
+    pub name: String,
+    pub weight: f32,
+}
+
+/// Profil stylu projektu: spójna estetyka kolejnych zasobów. Pliki `data/styles/<nazwa>.json` nadpisują wbudowane.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct StylePreset {
+    pub name: String,
+    pub keywords: String,
+    #[serde(default)]
+    pub negative: String,
+    #[serde(default)]
+    pub loras: Vec<LoraRef>,
+    /// opcjonalny obraz stylu: używany jako referencja (img2img, niska siła), gdy wywołanie nie podaje własnej
+    #[serde(default)]
+    pub reference_image: Option<String>,
+}
+
+fn builtin_styles() -> Vec<StylePreset> {
+    [
+        ("realistic", "photorealistic, highly detailed, natural lighting, sharp focus", "cartoon, painting, lowres, blurry, watermark, text"),
+        ("fantasy", "fantasy art, epic, painterly, dramatic lighting, highly detailed", "lowres, blurry, watermark, text, photo"),
+        ("texture", "seamless texture, flat even lighting, top-down view, high detail material", "perspective, shadows, objects, text, border, vignette"),
+        ("concept", "game concept art, clean silhouette, detailed, professional illustration", "lowres, blurry, watermark, text"),
+    ]
+    .map(|(n, k, neg)| StylePreset { name: n.into(), keywords: k.into(), negative: neg.into(), loras: vec![], reference_image: None })
+    .to_vec()
+}
 
 impl Core {
     pub fn new(cfg: Config) -> Self {
@@ -201,7 +225,8 @@ impl Core {
             ("loras", "lora", &["safetensors"][..]),
             ("vae", "vae", &["safetensors", "gguf"][..]),
             ("text_encoders", "text_encoder", &["safetensors", "gguf"][..]),
-            ("upscale", "upscale", &["param"][..]),
+            ("controlnet", "controlnet", &["safetensors", "gguf"][..]),
+            ("upscale", "upscale", &["pth", "safetensors", "gguf"][..]),
         ] {
             let Ok(rd) = std::fs::read_dir(self.cfg.models_dir.join(dir)) else { continue };
             for e in rd.flatten() {
@@ -232,7 +257,7 @@ impl Core {
             "assets_in_manifest": self.manifest.lock().unwrap().len(),
             "models": { "checkpoints": count("checkpoint"), "loras": count("lora") },
             "models_dir": self.cfg.models_dir,
-            "styles": STYLES.iter().map(|s| s.0).collect::<Vec<_>>(),
+            "styles": self.styles().iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
         })
     }
 
@@ -288,11 +313,132 @@ impl Core {
         Ok(["--diffusion-model", &m.path, "--vae", &vae, "--clip_l", &clip, "--t5xxl", &t5].map(String::from).to_vec())
     }
 
+    pub fn styles(&self) -> Vec<StylePreset> {
+        let mut v = builtin_styles();
+        if let Ok(rd) = std::fs::read_dir(self.cfg.data_dir.join("styles")) {
+            for e in rd.flatten() {
+                if let Some(p) = std::fs::read_to_string(e.path()).ok().and_then(|t| serde_json::from_str::<StylePreset>(&t).ok()) {
+                    v.retain(|x| !x.name.eq_ignore_ascii_case(&p.name));
+                    v.push(p);
+                }
+            }
+        }
+        v
+    }
+
+    pub fn save_style(&self, p: &StylePreset) -> Result<(), String> {
+        // nazwa trafia do nazwy pliku: tylko bezpieczne znaki
+        if p.name.is_empty() || !p.name.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            return Err("nazwa stylu: tylko litery, cyfry, '-' i '_'".into());
+        }
+        let dir = self.cfg.data_dir.join("styles");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join(format!("{}.json", p.name)), serde_json::to_string_pretty(p).unwrap()).map_err(|e| e.to_string())
+    }
+
+    pub fn get_asset(&self, id: &str) -> Option<Asset> {
+        self.manifest.lock().unwrap().iter().find(|a| a.id == id).cloned()
+    }
+
+    fn update_asset(&self, id: &str, f: impl FnOnce(&mut Asset)) -> Result<Asset, String> {
+        let mut m = self.manifest.lock().unwrap();
+        let a = m.iter_mut().find(|a| a.id == id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
+        f(a);
+        let a = a.clone();
+        self.save_manifest(&m).map_err(|e| e.to_string())?;
+        Ok(a)
+    }
+
+    /// ops: seamless -> pbr -> alpha (kolejność wymuszona; PBR liczone z wersji bezszwowej, jeśli powstała).
+    pub fn process(&self, id: &str, ops: &[String], tolerance: f32) -> Result<(Asset, Vec<String>), String> {
+        use crate::postprocess as pp;
+        let asset = self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
+        if ops.is_empty() || ops.iter().any(|o| !["seamless", "pbr", "alpha"].contains(&o.as_str())) {
+            return Err("operations: niepusta lista z: seamless, pbr, alpha".into());
+        }
+        let dir = Path::new(&asset.image_path).parent().unwrap().to_path_buf();
+        let mut cur = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
+        let mut made: Vec<(String, String)> = Vec::new();
+        let mut save = |key: &str, file: &str, img: image::DynamicImage| -> Result<(), String> {
+            let p = dir.join(file);
+            img.save(&p).map_err(|e| e.to_string())?;
+            made.push((key.into(), p.to_string_lossy().into_owned()));
+            Ok(())
+        };
+        if ops.iter().any(|o| o == "seamless") {
+            cur = pp::seamless(&cur);
+            save("seamless", "seamless.png", cur.clone().into())?;
+        }
+        if ops.iter().any(|o| o == "pbr") {
+            let h = pp::height_map(&cur);
+            save("height", "height.png", h.clone().into())?;
+            save("normal", "normal.png", pp::normal_map(&h, 2.0).into())?;
+            save("roughness", "roughness.png", pp::roughness_map(&cur).into())?;
+        }
+        if ops.iter().any(|o| o == "alpha") {
+            save("alpha", "alpha.png", pp::remove_background(&cur, tolerance).into())?;
+        }
+        let files = made.iter().map(|m| m.1.clone()).collect();
+        let a = self.update_asset(id, |a| a.pbr.extend(made))?;
+        Ok((a, files))
+    }
+
+    /// Real-ESRGAN przez `sd -M upscale` (backend jak przy generowaniu). Wynik to nowy zasób z parent_id.
+    pub fn upscale(&self, id: &str, model: Option<&str>, repeats: u32) -> Result<GenReply, String> {
+        if !(1..=2).contains(&repeats) {
+            return Err("repeats: 1 (4x) lub 2 (16x)".into());
+        }
+        let src = self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
+        let models = self.list_models();
+        let ups: Vec<&ModelInfo> = models.iter().filter(|m| m.kind == "upscale").collect();
+        let m = match model {
+            Some(n) => ups.iter().find(|m| m.name.eq_ignore_ascii_case(n)).copied(),
+            None => ups.first().copied(),
+        }
+        .ok_or_else(|| format!("brak modelu ESRGAN w {}\\upscale (np. RealESRGAN_x4plus.pth)", self.cfg.models_dir.display()))?;
+        let sd_exe = self.hw.sd_exe(&self.cfg.bin_dir).ok_or("brak sd.exe (uruchom fetch-binaries.ps1)")?;
+        let new_id = format!("{}u", src.id);
+        let out_dir = self.cfg.data_dir.join("assets").join(&new_id);
+        let out = out_dir.join("image_upscaled.png");
+        std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        let job = Job::Upscale(UpscaleJob {
+            sd_exe: sd_exe.to_string_lossy().into_owned(),
+            model_path: m.path.clone(),
+            input: src.image_path.clone(),
+            output: out.to_string_lossy().into_owned(),
+            repeats,
+            timeout_secs: 600,
+        });
+        let secs = match self.call_worker(job, Duration::from_secs(660)) {
+            Outcome::Done { secs, .. } => secs,
+            Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
+            Outcome::Pong => return Err("nieoczekiwana odpowiedź workera".into()),
+        };
+        let img = image::open(&out).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?;
+        let thumb = out_dir.join("thumb.png");
+        img.thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
+        let asset = Asset {
+            id: new_id,
+            created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs(),
+            mode: "upscaled".into(),
+            width: img.width(),
+            height: img.height(),
+            image_path: out.to_string_lossy().into_owned(),
+            thumb_path: thumb.to_string_lossy().into_owned(),
+            pbr: Default::default(),
+            parent_id: Some(src.id.clone()),
+            ..src
+        };
+        self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
+        Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None })
+    }
+
     pub fn generate(&self, req: GenRequest) -> Result<GenReply, String> {
         if req.prompt.trim().is_empty() {
             return Err("prompt jest pusty".into());
         }
         let mut warnings = Vec::new();
+        let mut references = req.references.clone();
 
         let models = self.list_models();
         let checkpoints: Vec<&ModelInfo> = models.iter().filter(|m| m.kind == "checkpoint").collect();
@@ -332,11 +478,24 @@ impl Core {
 
         let (mut prompt, mut negative) = (req.prompt.clone(), req.negative.clone().unwrap_or_default());
         if let Some(s) = &req.style {
-            let (_, kw, neg) = STYLES.iter().find(|x| x.0.eq_ignore_ascii_case(s)).ok_or_else(|| {
-                format!("nieznany styl '{s}'; dostępne: {:?}", STYLES.iter().map(|x| x.0).collect::<Vec<_>>())
+            let styles = self.styles();
+            let st = styles.iter().find(|x| x.name.eq_ignore_ascii_case(s)).ok_or_else(|| {
+                format!("nieznany styl '{s}'; dostępne: {:?}", styles.iter().map(|x| &x.name).collect::<Vec<_>>())
             })?;
-            prompt = format!("{prompt}, {kw}");
-            negative = if negative.is_empty() { neg.to_string() } else { format!("{negative}, {neg}") };
+            prompt = format!("{prompt}, {}", st.keywords);
+            for l in &st.loras {
+                prompt.push_str(&format!(" <lora:{}:{}>", l.name, l.weight));
+            }
+            negative = match (negative.is_empty(), st.negative.is_empty()) {
+                (_, true) => negative,
+                (true, false) => st.negative.clone(),
+                (false, false) => format!("{negative}, {}", st.negative),
+            };
+            if references.is_empty() {
+                if let Some(r) = &st.reference_image {
+                    references.push(RefImage { path: r.clone(), mode: "style".into(), strength: 0.3 });
+                }
+            }
         }
 
         let seed = req.seed.unwrap_or_else(|| {
@@ -344,10 +503,11 @@ impl Core {
         });
 
         let (mut init_image, mut strength) = (None, 0.75f32);
-        if req.references.len() > 1 {
+        let mut control: Option<(String, String, f32, Option<String>)> = None;
+        if references.len() > 1 {
             warnings.push("użyto tylko pierwszego obrazu referencyjnego (sd.cpp przyjmuje jeden obraz wejściowy)".into());
         }
-        if let Some(r) = req.references.first() {
+        if let Some(r) = references.first() {
             if !Path::new(&r.path).is_file() {
                 return Err(format!("obraz referencyjny nie istnieje: {}", r.path));
             }
@@ -358,9 +518,18 @@ impl Core {
                     strength = strength.min(0.35);
                     warnings.push("IP-Adapter nie jest wspierany przez sd.cpp: tryb 'style' wykonano jako img2img o niskiej sile".into());
                 }
-                o => return Err(format!("tryb referencji '{o}' nie jest jeszcze zaimplementowany (Etap 2: ControlNet)")),
+                "canny" | "depth" | "structure" => {
+                    let want = if r.mode == "structure" { "" } else { r.mode.as_str() };
+                    let cn = models.iter().find(|m| m.kind == "controlnet" && m.name.to_lowercase().contains(want)).ok_or_else(|| {
+                        format!("brak modelu ControlNet '{want}' w {}\\controlnet", self.cfg.models_dir.display())
+                    })?;
+                    control = Some((cn.path.clone(), r.path.clone(), r.strength, (r.mode != "structure").then(|| r.mode.clone())));
+                }
+                o => return Err(format!("nieznany tryb referencji '{o}' (img2img|style|canny|depth|structure)")),
             }
-            init_image = Some(r.path.clone());
+            if control.is_none() {
+                init_image = Some(r.path.clone());
+            }
         }
 
         let id = format!(
@@ -388,6 +557,11 @@ impl Core {
             lora_dir: lora_dir.is_dir().then(|| lora_dir.to_string_lossy().into_owned()),
             out_path: image_path.to_string_lossy().into_owned(),
             timeout_secs: 900,
+            control_net: control.as_ref().map(|c| c.0.clone()),
+            control_image: control.as_ref().map(|c| c.1.clone()),
+            control_strength: control.as_ref().map_or(0.0, |c| c.2),
+            control_type: control.as_ref().and_then(|c| c.3.clone()),
+            ..Default::default()
         });
         let (secs, it_per_s) = match self.call_worker(job, Duration::from_secs(960)) {
             Outcome::Done { secs, it_per_s, .. } => (secs, it_per_s),
@@ -418,7 +592,7 @@ impl Core {
             pbr: Default::default(),
             tags: req.tags,
             parent_id: req.parent_id,
-            refs: req.references,
+            refs: references,
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         let next_step = (requested == "auto").then(|| {

@@ -30,6 +30,8 @@ pub struct GuiApp {
     rx: Option<mpsc::Receiver<Result<GenReply, String>>>,
     tests: Arc<Mutex<Vec<TestResult>>>,
     tests_running: Arc<AtomicBool>,
+    preset: crate::core::StylePreset,
+    preset_loras: String,
 }
 
 fn uri(p: &str) -> String {
@@ -57,6 +59,8 @@ impl GuiApp {
             rx: None,
             tests: Default::default(),
             tests_running: Default::default(),
+            preset: crate::core::StylePreset { name: String::new(), keywords: String::new(), negative: String::new(), loras: vec![], reference_image: None },
+            preset_loras: String::new(),
         }
     }
 
@@ -105,8 +109,8 @@ impl GuiApp {
                 });
                 egui::ComboBox::from_label("styl").selected_text(if self.style.is_empty() { "-" } else { &self.style }).show_ui(ui, |ui| {
                     ui.selectable_value(&mut self.style, String::new(), "-");
-                    for s in ["realistic", "fantasy", "texture", "concept"] {
-                        ui.selectable_value(&mut self.style, s.to_string(), s);
+                    for s in self.core.styles() {
+                        ui.selectable_value(&mut self.style, s.name.clone(), s.name);
                     }
                 });
                 egui::ComboBox::from_label("model").selected_text(if self.model.is_empty() { "(pierwszy)" } else { &self.model }).show_ui(ui, |ui| {
@@ -139,6 +143,9 @@ impl GuiApp {
                         egui::ComboBox::from_id_salt(("refmode", i)).selected_text(&r.mode).show_ui(ui, |ui| {
                             ui.selectable_value(&mut r.mode, "img2img".into(), "img2img");
                             ui.selectable_value(&mut r.mode, "style".into(), "style (img2img, niska siła)");
+                            for m in ["canny", "depth", "structure"] {
+                                ui.selectable_value(&mut r.mode, m.into(), format!("{m} (ControlNet)"));
+                            }
                         });
                         ui.add(egui::Slider::new(&mut r.strength, 0.0..=1.0).text("strength"));
                     });
@@ -170,6 +177,25 @@ impl GuiApp {
                 if let Some(n) = &r.next_step {
                     ui.label(n);
                 }
+                let id = r.asset.id.clone();
+                ui.horizontal(|ui| {
+                    let mut op: Option<Vec<String>> = None;
+                    if ui.button("Upscale x4").clicked() {
+                        op = Some(vec![]);
+                    }
+                    if ui.button("Seamless + PBR").clicked() {
+                        op = Some(vec!["seamless".into(), "pbr".into()]);
+                    }
+                    if ui.button("Wytnij tło (alfa)").clicked() {
+                        op = Some(vec!["alpha".into()]);
+                    }
+                    if let Some(ops) = op {
+                        self.status = match if ops.is_empty() { self.core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { self.core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) } {
+                            Ok(f) => format!("Zapisano: {f}"),
+                            Err(e) => format!("Błąd: {e}"),
+                        };
+                    }
+                });
             }
         });
     }
@@ -227,6 +253,37 @@ impl GuiApp {
         ui.label(format!("dane: {}", self.core.cfg.data_dir.display()));
         ui.label(format!("MCP HTTP: http://127.0.0.1:{}/mcp (SSE: /sse)", self.core.cfg.http_port));
         ui.label("Zmiana ścieżek/portu: edytuj config.json obok exe i uruchom ponownie.");
+        ui.separator();
+        ui.heading("Profil stylu projektu");
+        ui.horizontal(|ui| {
+            ui.label("nazwa");
+            ui.text_edit_singleline(&mut self.preset.name);
+        });
+        ui.label("słowa kluczowe (oświetlenie, paleta, klimat)");
+        ui.text_edit_multiline(&mut self.preset.keywords);
+        ui.label("negatywny prompt");
+        ui.text_edit_singleline(&mut self.preset.negative);
+        ui.label("LoRA: nazwa:waga, nazwa:waga");
+        ui.text_edit_singleline(&mut self.preset_loras);
+        ui.label("obraz stylu (opcjonalnie, ścieżka)");
+        let mut r = self.preset.reference_image.clone().unwrap_or_default();
+        ui.text_edit_singleline(&mut r);
+        self.preset.reference_image = (!r.is_empty()).then_some(r);
+        if ui.button("Zapisz profil").clicked() {
+            self.preset.loras = self
+                .preset_loras
+                .split(',')
+                .filter_map(|p| {
+                    let (n, w) = p.trim().split_once(':')?;
+                    Some(crate::core::LoraRef { name: n.trim().into(), weight: w.trim().parse().ok()? })
+                })
+                .collect();
+            self.status = match self.core.save_style(&self.preset) {
+                Ok(()) => format!("Zapisano styl '{}'", self.preset.name),
+                Err(e) => format!("Błąd: {e}"),
+            };
+        }
+        ui.label(&self.status);
     }
 }
 

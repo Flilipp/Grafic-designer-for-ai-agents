@@ -6,20 +6,26 @@ use std::sync::Arc;
 
 pub fn tools() -> Value {
     let refs = json!({"type":"array","description":"Obrazy referencyjne (używany jest pierwszy)","items":{"type":"object",
-        "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style"]},"strength":{"type":"number","minimum":0,"maximum":1}},
+        "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style","canny","depth","structure"],"description":"style = img2img o niskiej sile (brak IP-Adapter); canny/depth/structure = ControlNet (model w models/controlnet; obraz referencyjny musi być gotową mapą krawędzi/głębi)"},"strength":{"type":"number","minimum":0,"maximum":1}},
         "required":["path"]}});
     json!([
       {"name":"generate_asset","description":"Generuje obraz z promptu i opcjonalnych referencji. mode=auto zwraca szybki szkic (512px) z podpowiedzią kolejnego kroku; final = pełna rozdzielczość. Wywołanie trwa od sekund do minut.",
        "inputSchema":{"type":"object","properties":{
          "prompt":{"type":"string"},"negative":{"type":"string"},
          "mode":{"type":"string","enum":["auto","draft","final"],"default":"auto"},
-         "style":{"type":"string","enum":["realistic","fantasy","texture","concept"]},
+         "style":{"type":"string","description":"realistic|fantasy|texture|concept lub własny preset (get_system_capabilities.styles)"},
          "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},
          "model":{"type":"string","description":"nazwa z list_models"},"references":refs,
          "tags":{"type":"array","items":{"type":"string"}},"parent_id":{"type":"string"}},
          "required":["prompt"]}},
       {"name":"search_existing_assets","description":"Szuka już wygenerowanych grafik w lokalnym manifeście (prompt, tagi, styl). Używaj przed generowaniem, żeby nie duplikować pracy.",
        "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"tag":{"type":"string"},"style":{"type":"string"},"limit":{"type":"integer","default":20}}}},
+      {"name":"upscale_asset","description":"Powiększa zasób 4x modelem ESRGAN (nowy zasób z parent_id). Użyj po zatwierdzeniu szkicu.",
+       "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"model":{"type":"string","description":"nazwa modelu ESRGAN z list_models (domyślnie pierwszy)"},"repeats":{"type":"integer","enum":[1,2],"default":1,"description":"1 = 4x, 2 = 16x"}},"required":["id"]}},
+      {"name":"process_game_asset","description":"Obróbka pod silnik gry: seamless (bezszwowe kafelkowanie), pbr (mapy normal/roughness/height), alpha (wycięcie jednolitego tła do PNG z alfą; prompt powinien dawać jednolite tło). Pliki trafiają do folderu zasobu, ścieżki do manifestu.",
+       "inputSchema":{"type":"object","properties":{"id":{"type":"string"},"operations":{"type":"array","items":{"type":"string","enum":["seamless","pbr","alpha"]}},"alpha_tolerance":{"type":"number","default":30}},"required":["id","operations"]}},
+      {"name":"save_style_preset","description":"Zapisuje profil stylu projektu (słowa kluczowe, LoRA, opcjonalny obraz stylu), używany potem jako generate_asset.style.",
+       "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"keywords":{"type":"string"},"negative":{"type":"string"},"loras":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"weight":{"type":"number"}},"required":["name","weight"]}},"reference_image":{"type":"string"}},"required":["name","keywords"]}},
       {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
       {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
     ])
@@ -38,6 +44,30 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
             text(&json!(core.search(g("query").unwrap_or(""), g("tag"), g("style"), limit)), false)
         }
+        "upscale_asset" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let repeats = args.get("repeats").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+            match core.upscale(id, args.get("model").and_then(|v| v.as_str()), repeats) {
+                Ok(r) => text(&json!(r), false),
+                Err(e) => text(&json!({"error": e}), true),
+            }
+        }
+        "process_game_asset" => {
+            let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let ops: Vec<String> = args.get("operations").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect()).unwrap_or_default();
+            let tol = args.get("alpha_tolerance").and_then(|v| v.as_f64()).unwrap_or(30.0) as f32;
+            match core.process(id, &ops, tol) {
+                Ok((a, files)) => text(&json!({"asset": a, "created_files": files}), false),
+                Err(e) => text(&json!({"error": e}), true),
+            }
+        }
+        "save_style_preset" => match serde_json::from_value::<crate::core::StylePreset>(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(p) => match core.save_style(&p) {
+                Ok(()) => text(&json!({"saved": p.name}), false),
+                Err(e) => text(&json!({"error": e}), true),
+            },
+        },
         "generate_asset" => match serde_json::from_value::<GenRequest>(args) {
             Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
             Ok(req) => match core.generate(req) {
@@ -181,7 +211,7 @@ mod tests {
         assert_eq!(r["result"]["serverInfo"]["name"], "truchan");
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["generate_asset", "search_existing_assets", "get_system_capabilities", "list_models"]);
+        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "get_system_capabilities", "list_models"]);
         assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);

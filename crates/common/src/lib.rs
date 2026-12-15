@@ -20,12 +20,29 @@ pub struct GenJob {
     pub lora_dir: Option<String>,
     pub out_path: String,
     pub timeout_secs: u64,
+    /// ControlNet (opcjonalnie): model, gotowy obraz sterujący (mapa krawędzi/głębi), siła, typ (--control-type)
+    pub control_net: Option<String>,
+    pub control_image: Option<String>,
+    pub control_strength: f32,
+    pub control_type: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct UpscaleJob {
+    /// ten sam sd-cli, tryb `-M upscale` (ESRGAN na tym samym backendzie co generowanie, czyli CUDA)
+    pub sd_exe: String,
+    pub model_path: String,
+    pub input: String,
+    pub output: String,
+    pub repeats: u32,
+    pub timeout_secs: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Job {
     Ping,
     Gen(GenJob),
+    Upscale(UpscaleJob),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
