@@ -56,6 +56,8 @@ pub struct Mesh3dJob {
     pub mc_resolution: u32,
     /// 0 = bez redukcji trójkątów
     pub faces: u32,
+    /// rozdzielczość tekstury; 0 = kolory wierzchołków
+    pub texture_res: u32,
     pub timeout_secs: u64,
 }
 

@@ -165,6 +165,8 @@ pub struct Model3dRequest {
     pub faces: Option<u32>,
     /// rozdzielczość marching cubes 64..512 (domyślnie 256)
     pub resolution: Option<u32>,
+    /// rozdzielczość tekstury 256..4096 (domyślnie 1024); 0 = kolory wierzchołków zamiast tekstury
+    pub texture_res: Option<u32>,
     /// tolerancja wycinania tła (domyślnie 40; cienie neutralne i jasne są usuwane osobno)
     pub alpha_tolerance: Option<f32>,
     pub tags: Vec<String>,
@@ -523,6 +525,7 @@ impl Core {
             out_dir: out_dir.to_string_lossy().into_owned(),
             mc_resolution: req.resolution.unwrap_or(256).clamp(64, 512),
             faces: req.faces.unwrap_or(20000),
+            texture_res: match req.texture_res.unwrap_or(1024) { 0 => 0, n => n.clamp(256, 4096) },
             timeout_secs: 900,
         });
         let (stats, secs) = match self.call_worker(job, Duration::from_secs(960)) {
@@ -535,6 +538,9 @@ impl Core {
             a.mesh.insert("glb".into(), glb.to_string_lossy().into_owned());
             a.mesh.insert("obj".into(), obj.to_string_lossy().into_owned());
             a.mesh.insert("cutout".into(), cutout.to_string_lossy().into_owned());
+            if out_dir.join("texture.png").is_file() {
+                a.mesh.insert("texture".into(), out_dir.join("texture.png").to_string_lossy().into_owned());
+            }
         })?;
         Ok(Model3dReply { asset, stats, secs })
     }

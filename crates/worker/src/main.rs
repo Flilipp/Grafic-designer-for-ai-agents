@@ -162,7 +162,7 @@ fn mesh3d(m: Mesh3dJob) -> Outcome {
     let _ = std::fs::remove_file(&glb);
     let mut cmd = Command::new(&m.python);
     cmd.args(["-u", &m.script, "--input", &m.input, "--out-dir", &m.out_dir, "--repo", &m.repo])
-        .args(["--mc-resolution", &m.mc_resolution.to_string(), "--faces", &m.faces.to_string()])
+        .args(["--mc-resolution", &m.mc_resolution.to_string(), "--faces", &m.faces.to_string(), "--texture-res", &m.texture_res.to_string()])
         .env("HF_HOME", &m.hf_home)
         .env("PYTHONIOENCODING", "utf-8");
     match exec_raw(cmd, &glb.to_string_lossy(), m.timeout_secs) {

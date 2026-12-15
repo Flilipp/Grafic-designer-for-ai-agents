@@ -176,13 +176,14 @@ fn model3d(core: &Core) -> TestResult {
     );
     let job = Job::Mesh3d(Mesh3dJob {
         python: python.to_string_lossy().into(), script: script.to_string_lossy().into(), repo: repo.to_string_lossy().into(), hf_home: hf.to_string_lossy().into(),
-        input: input.to_string_lossy().into(), out_dir: dir.join("mesh").to_string_lossy().into(), mc_resolution: 128, faces: 5000, timeout_secs: 600,
+        input: input.to_string_lossy().into(), out_dir: dir.join("mesh").to_string_lossy().into(), mc_resolution: 128, faces: 5000, texture_res: 512, timeout_secs: 600,
     });
     match core.call_worker(job, Duration::from_secs(660)) {
         Outcome::Mesh { out_dir, stats, secs } => {
             let glb = std::path::Path::new(&out_dir).join("model.glb");
             let faces = serde_json::from_str::<serde_json::Value>(&stats).ok().and_then(|v| v["faces"].as_u64()).unwrap_or(0);
-            if glb.is_file() && faces > 100 { r(n, Status::Pass, format!("{faces} trójkątów, {secs:.0}s, {stats}")) } else { r(n, Status::Fail, format!("pusty wynik: {stats}")) }
+            let tex = std::path::Path::new(&out_dir).join("texture.png").is_file();
+            if glb.is_file() && tex && faces > 100 { r(n, Status::Pass, format!("{faces} trójkątów, {secs:.0}s, {stats}")) } else { r(n, Status::Fail, format!("pusty wynik: {stats}")) }
         }
         Outcome::Error { kind, message } => r(n, Status::Fail, format!("[{kind}] {message}")),
         _ => r(n, Status::Fail, "nieoczekiwana odpowiedź workera"),

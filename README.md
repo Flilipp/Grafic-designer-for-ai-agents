@@ -29,9 +29,9 @@ Przetestowane na RTX 5070 Ti: `flux1-schnell-Q4_K_S.gguf` (city96/FLUX.1-schnell
 Upscale: `models\upscale\RealESRGAN_x4plus.pth` (github.com/xinntao/Real-ESRGAN, release v0.1.0).
 
 ## Modele 3D
-`generate_model_3d` robi siatkę 3D (GLB + OBJ z kolorami wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
+`generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
 Środowisko instaluje `setup-3d.ps1` (venv z PyTorch CUDA 12.8, klon TripoSR, wagi; około 6 GB, bez admina). Wersja `transformers` jest przypięta do 4.46.3, bo nowsze zmieniają nazwy warstw ViT i wagi się nie ładują.
-Siatka ma oś Y w górę (jak glTF). Ograniczenia: kolory są w wierzchołkach, nie w teksturze; siatka nie jest szczelna; tył obiektu model domyślnie "dopowiada"; cień pod obiektem potrafi dać artefakt (obiekt musi dać się wyciąć z jednolitego tła).
+Siatka ma oś Y w górę (jak glTF). Tekstura: UV z `xatlas`, kolor odpytywany z pola TripoSR; atlas jest nieco poszarpany, bo siatka z marching cubes jest chropowata. Ograniczenia: siatka nie jest szczelna; tył obiektu model domyślnie "dopowiada"; cień pod obiektem potrafi dać artefakt (obiekt musi dać się wyciąć z jednolitego tła).
 
 ## Klient MCP
 stdio (np. Claude Code):
