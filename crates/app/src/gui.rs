@@ -28,6 +28,7 @@ pub struct GuiApp {
     status: String,
     last: Option<GenReply>,
     rx: Option<mpsc::Receiver<Result<GenReply, String>>>,
+    job_rx: Option<mpsc::Receiver<String>>,
     tests: Arc<Mutex<Vec<TestResult>>>,
     tests_running: Arc<AtomicBool>,
     preset: crate::core::StylePreset,
@@ -57,6 +58,7 @@ impl GuiApp {
             status: String::new(),
             last: None,
             rx: None,
+            job_rx: None,
             tests: Default::default(),
             tests_running: Default::default(),
             preset: crate::core::StylePreset { name: String::new(), keywords: String::new(), negative: String::new(), loras: vec![], reference_image: None },
@@ -190,10 +192,19 @@ impl GuiApp {
                         op = Some(vec!["alpha".into()]);
                     }
                     if let Some(ops) = op {
-                        self.status = match if ops.is_empty() { self.core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { self.core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) } {
-                            Ok(f) => format!("Zapisano: {f}"),
-                            Err(e) => format!("Błąd: {e}"),
-                        };
+                        // w wątku, żeby okno nie zamarzało na czas upscale/obróbki
+                        let (tx, rx) = mpsc::channel();
+                        let (core, ctx2, id) = (self.core.clone(), ctx.clone(), id.clone());
+                        std::thread::spawn(move || {
+                            let r = if ops.is_empty() { core.upscale(&id, None, 1).map(|r| r.asset.image_path) } else { core.process(&id, &ops, 30.0).map(|r| r.1.join(", ")) };
+                            let _ = tx.send(match r {
+                                Ok(f) => format!("Zapisano: {f}"),
+                                Err(e) => format!("Błąd: {e}"),
+                            });
+                            ctx2.request_repaint();
+                        });
+                        self.job_rx = Some(rx);
+                        self.status = "Przetwarzanie...".into();
                     }
                 });
             }
@@ -299,6 +310,12 @@ impl eframe::App for GuiApp {
                     Err(e) => self.status = format!("Błąd: {e}"),
                 }
                 self.rx = None;
+            }
+        }
+        if let Some(rx) = &self.job_rx {
+            if let Ok(msg) = rx.try_recv() {
+                self.status = msg;
+                self.job_rx = None;
             }
         }
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
