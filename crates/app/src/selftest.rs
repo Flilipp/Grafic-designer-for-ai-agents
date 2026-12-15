@@ -33,7 +33,7 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
 }
 
 pub fn run_all(core: &Core) -> Vec<TestResult> {
-    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core)];
+    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core), transparent(core)];
     // Testy nie zostawiają śladów w bibliotece użytkownika.
     for a in core.assets().into_iter().filter(|a| a.tags.iter().any(|t| t.starts_with("selftest"))) {
         let _ = core.delete_asset(&a.id);
@@ -157,6 +157,47 @@ fn mcp_loopback(core: &Core) -> TestResult {
         return r(n, Status::Fail, "asset nie trafił do manifestu");
     }
     r(n, Status::Pass, format!("{count} narzędzi, generacja i wpis w manifeście OK"))
+}
+
+/// Test 7: obiekt bez tła (PNG RGBA), także po upscalu: kanał alfa musi przetrwać.
+fn transparent(core: &Core) -> TestResult {
+    let n = "7. Obiekt bez tła (alfa)";
+    if let Some(why) = ready(core) {
+        return r(n, Status::Skipped, why);
+    }
+    let g = match core.generate(GenRequest {
+        prompt: "a single red apple".into(), mode: Some("draft".into()), width: Some(256), height: Some(256), seed: Some(3),
+        transparent: Some(true), tags: vec!["selftest-alpha".into()], ..Default::default()
+    }) {
+        Ok(g) => g,
+        Err(e) => return r(n, Status::Fail, e),
+    };
+    if !g.asset.transparent {
+        return r(n, Status::Fail, format!("brak przezroczystości; ostrzeżenia: {:?}", g.warnings));
+    }
+    let alpha_at = |path: &str, fx: f32, fy: f32| image::open(path).map(|i| i.to_rgba8()).map(|i| i.get_pixel((i.width() as f32 * fx) as u32, (i.height() as f32 * fy) as u32).0[3]);
+    let (corner, center) = match (alpha_at(&g.asset.image_path, 0.02, 0.02), alpha_at(&g.asset.image_path, 0.5, 0.5)) {
+        (Ok(c), Ok(m)) => (c, m),
+        _ => return r(n, Status::Fail, "nie można odczytać PNG RGBA"),
+    };
+    if corner > 10 || center < 245 {
+        return r(n, Status::Fail, format!("maska zła: róg alfa={corner} (ma być ~0), środek alfa={center} (ma być ~255)"));
+    }
+    if !g.asset.source_path.as_deref().is_some_and(|p| std::path::Path::new(p).is_file()) {
+        return r(n, Status::Fail, "brak oryginału source.png");
+    }
+    let mut detail = format!("róg alfa={corner}, środek alfa={center}, wycięcie: {}", g.cutout.as_deref().unwrap_or("?"));
+    if core.list_models().iter().any(|m| m.kind == "upscale") {
+        match core.upscale(&g.asset.id, None, 1) {
+            Ok(u) => match alpha_at(&u.asset.image_path, 0.02, 0.02) {
+                Ok(c) if c <= 10 && u.asset.width == g.asset.width * 4 => detail.push_str(&format!("; po upscalu {}px róg alfa={c}", u.asset.width)),
+                Ok(c) => return r(n, Status::Fail, format!("alfa po upscalu zła: róg={c}, szerokość {}", u.asset.width)),
+                Err(e) => return r(n, Status::Fail, e.to_string()),
+            },
+            Err(e) => return r(n, Status::Fail, format!("upscale zasobu przezroczystego: {e}")),
+        }
+    }
+    r(n, Status::Pass, detail)
 }
 
 /// Test 6: LoRA z promptu musi realnie zmieniać obraz także na serwerze (sd-server sam ignoruje znaczniki `<lora:..>`).

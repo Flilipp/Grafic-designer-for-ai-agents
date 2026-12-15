@@ -38,6 +38,14 @@ Generowanie idzie przez działający `sd-server` zamiast uruchamiania `sd-cli` p
 - Gdy serwer nie wystartuje albo zawiedzie, aplikacja wraca do `sd-cli`; odpowiedź ma wtedy `engine: "cli (serwer: powód)"`. Wyłączenie: `"use_sd_server": false` w `config.json` obok exe.
 - Opcje w `config.json`: `use_sd_server` (domyślnie `true`), `sd_server_idle_secs` (domyślnie `300`).
 
+## Obiekty bez tła
+`generate_asset` z `transparent: true` (w GUI pole „bez tła (przezroczysty PNG)”) zwraca PNG RGBA z wyciętym obiektem. Do promptu dochodzi „isolated on a plain white background”, potem model segmentacji **ISNet** (Apache-2.0, ONNX Runtime na CPU, około 1 s) wycina obiekt, a kolory brzegów są „wylewane” z wnętrza, żeby na ciemnym tle nie było jasnej obwódki. Oryginał z tłem zostaje obok jako `source.png` (`source_path` w manifeście). `image.png` jest wtedy obrazem z alfą, a miniatura i `upscale_asset` zachowują przezroczystość (ESRGAN powiększa RGB, alfa jest skalowana osobno).
+- Model segmentacji instaluje `setup-3d.ps1` (razem ze środowiskiem 3D). Bez niego aplikacja wycina tło kolorem i zalewaniem od krawędzi, co działa tylko dla jednolitego tła, a odpowiedź informuje o użytej metodzie (`cutout`).
+- Maska jest czyszczona: oderwane, słabe fragmenty znikają, małe dziury w obiekcie są wypełniane, duże (ucho kubka) zostają.
+- Jeśli wycięcie się nie uda (obiekt zajmuje poniżej 0,5% albo ponad 97% kadru), zostaje obraz z tłem i ostrzeżenie w `warnings`; generacja nie przepada.
+- Nie dotyczy stylu `texture`. `process_game_asset` z `alpha` i `seamless` odmawia dla zasobów, które już są bez tła. `generate_model_3d` korzysta z tej samej maski.
+- Ograniczenia: białe obiekty na białym tle model rozpoznaje gorzej (wypełnianie dziur łata większość takich przypadków); cienie i elementy sceny przy obiekcie mogą zostać w masce jako szary kształt.
+
 ## Modele 3D
 `generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
 Środowisko instaluje `setup-3d.ps1` (venv z PyTorch CUDA 12.8, klon TripoSR, wagi; około 6 GB, bez admina). Wersja `transformers` jest przypięta do 4.46.3, bo nowsze zmieniają nazwy warstw ViT i wagi się nie ładują.

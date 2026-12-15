@@ -43,6 +43,7 @@ pub struct GuiApp {
     width: u32,
     height: u32,
     auto_size: bool,
+    transparent: bool,
     seed: String,
     model: String,
     tags: String,
@@ -79,6 +80,7 @@ impl GuiApp {
             width: 512,
             height: 512,
             auto_size: true,
+            transparent: false,
             seed: String::new(),
             model: String::new(),
             tags: String::new(),
@@ -104,6 +106,7 @@ impl GuiApp {
             height: (!self.auto_size).then_some(self.height),
             seed: self.seed.trim().parse().ok(),
             model: (!self.model.is_empty()).then(|| self.model.clone()),
+            transparent: self.transparent.then_some(true),
             references: self.refs.clone(),
             tags: self.tags.split(',').map(|t| t.trim().to_string()).filter(|t| !t.is_empty()).collect(),
             ..Default::default()
@@ -160,6 +163,7 @@ impl GuiApp {
                     ui.label("x");
                     ui.add(egui::DragValue::new(&mut self.height).range(64..=4096).speed(8));
                 }
+                ui.checkbox(&mut self.transparent, "bez tła (przezroczysty PNG)");
                 ui.label("seed");
                 ui.add(egui::TextEdit::singleline(&mut self.seed).desired_width(90.0).hint_text("losowy"));
                 ui.label("tagi");
@@ -259,7 +263,11 @@ impl GuiApp {
                 for (i, a) in assets.iter().enumerate() {
                     ui.vertical(|ui| {
                         ui.add(egui::Image::new(uri(&a.thumb_path)).fit_to_exact_size(egui::vec2(180.0, 180.0)));
-                        let badge = if a.mesh.contains_key("glb") { " | model 3D" } else { "" };
+                        let badge = match (a.mesh.contains_key("glb"), a.transparent) {
+                            (true, _) => " | model 3D",
+                            (false, true) => " | bez tła",
+                            _ => "",
+                        };
                         ui.label(format!("{} {}x{}{badge}", a.mode, a.width, a.height));
                         ui.label(a.prompt.chars().take(26).collect::<String>());
                     });

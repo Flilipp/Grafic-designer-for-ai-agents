@@ -65,12 +65,24 @@ pub struct Mesh3dJob {
     pub timeout_secs: u64,
 }
 
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct CutoutJob {
+    pub python: String,
+    pub script: String,
+    pub model: String,
+    pub input: String,
+    /// PNG RGBA z maską alfa
+    pub output: String,
+    pub timeout_secs: u64,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub enum Job {
     Ping,
     Gen(GenJob),
     Upscale(UpscaleJob),
     Mesh3d(Mesh3dJob),
+    Cutout(CutoutJob),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]

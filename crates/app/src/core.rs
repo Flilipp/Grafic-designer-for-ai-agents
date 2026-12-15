@@ -190,6 +190,11 @@ pub struct Asset {
     pub pbr: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub mesh: std::collections::BTreeMap<String, String>,
+    /// obraz ma przezroczyste tło (PNG RGBA); oryginał z tłem leży w `source_path`
+    #[serde(default)]
+    pub transparent: bool,
+    #[serde(default)]
+    pub source_path: Option<String>,
     #[serde(default)]
     pub tags: Vec<String>,
     pub parent_id: Option<String>,
@@ -234,6 +239,8 @@ pub struct GenRequest {
     pub height: Option<u32>,
     pub seed: Option<i64>,
     pub steps: Option<u32>,
+    /// wynik bez tła (PNG RGBA): obiekt wycinany modelem segmentacji, oryginał zostaje jako source.png
+    pub transparent: Option<bool>,
     /// guidance (cfg); domyślnie 1.0 dla modeli destylowanych, 7.0 dla pozostałych (LCM-LoRA: ok. 1.5)
     pub cfg: Option<f32>,
     pub model: Option<String>,
@@ -283,6 +290,8 @@ pub struct GenReply {
     pub next_step: Option<String>,
     /// "server" (model w pamięci) albo "cli" (+ powód powrotu do sd-cli)
     pub engine: String,
+    /// metoda wycięcia tła przy `transparent` (isnet albo color-key)
+    pub cutout: Option<String>,
 }
 
 pub struct Core {
@@ -600,6 +609,9 @@ impl Core {
         if ops.is_empty() || ops.iter().any(|o| !["seamless", "pbr", "alpha"].contains(&o.as_str())) {
             return Err("operations: niepusta lista z: seamless, pbr, alpha".into());
         }
+        if asset.transparent && ops.iter().any(|o| o == "alpha" || o == "seamless") {
+            return Err("zasób ma już przezroczyste tło: alpha jest zbędne, a seamless nie dotyczy pojedynczych obiektów".into());
+        }
         let dir = Path::new(&asset.image_path).parent().unwrap().to_path_buf();
         let mut cur = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
         let mut made: Vec<(String, String)> = Vec::new();
@@ -649,10 +661,18 @@ impl Core {
         let out_dir = self.cfg.data_dir.join("assets").join(&new_id);
         let out = out_dir.join("image_upscaled.png");
         std::fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
+        // ESRGAN powiększa tylko RGB: dla zasobu z przezroczystością podajemy RGB, a alfę skalujemy osobno
+        let upscale_input = if src.transparent {
+            let rgb_in = out_dir.join("_rgb_in.png");
+            image::open(&src.image_path).map_err(|e| e.to_string())?.to_rgb8().save(&rgb_in).map_err(|e| e.to_string())?;
+            rgb_in.to_string_lossy().into_owned()
+        } else {
+            src.image_path.clone()
+        };
         let job = Job::Upscale(UpscaleJob {
             sd_exe: sd_exe.to_string_lossy().into_owned(),
             model_path: m.path.clone(),
-            input: src.image_path.clone(),
+            input: upscale_input.clone(),
             output: out.to_string_lossy().into_owned(),
             repeats,
             timeout_secs: 600,
@@ -662,6 +682,12 @@ impl Core {
             Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
             _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
+        if src.transparent {
+            let up = image::open(&out).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?.to_rgb8();
+            let alpha = image::open(&src.image_path).map_err(|e| e.to_string())?.to_rgba8();
+            crate::postprocess::apply_alpha_resized(&up, &alpha).save(&out).map_err(|e| e.to_string())?;
+            let _ = std::fs::remove_file(out_dir.join("_rgb_in.png"));
+        }
         let img = image::open(&out).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?;
         let thumb = out_dir.join("thumb.png");
         img.thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
@@ -675,16 +701,48 @@ impl Core {
             thumb_path: thumb.to_string_lossy().into_owned(),
             pbr: Default::default(),
             mesh: Default::default(),
+            source_path: None,
             parent_id: Some(src.id.clone()),
             ..src
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
-        Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None, engine: "cli".into() })
+        Ok(GenReply { asset, it_per_s: None, secs, warnings: vec![], next_step: None, engine: "cli".into(), cutout: None })
     }
 
     /// Czy obok sd-cli leży sd-server (wszystkie warianty z wydania go zawierają).
     pub fn sd_server_available(&self) -> bool {
         self.hw.sd_exe(&self.cfg.bin_dir).is_some_and(|p| p.with_file_name("sd-server.exe").is_file())
+    }
+
+    /// Wycina obiekt z tła: model segmentacji (ISNet, CPU) gdy jest zainstalowany, inaczej kolor tła + zalewanie od krawędzi
+    /// (działa tylko dla jednolitego tła). Zwraca obraz RGBA i nazwę metody.
+    pub fn cutout_rgba(&self, rgb: &image::RgbImage, workdir: &Path, tolerance: f32) -> (image::RgbaImage, String) {
+        let (python, _, _, _) = self.model3d_paths();
+        let script = self.cfg.three_d_dir.join("cutout.py");
+        let model = self.cfg.three_d_dir.join("models").join("isnet-general-use.onnx");
+        if python.is_file() && script.is_file() && model.is_file() {
+            let (inp, out) = (workdir.join("_cut_in.png"), workdir.join("_cut_out.png"));
+            if rgb.save(&inp).is_ok() {
+                let job = Job::Cutout(CutoutJob {
+                    python: python.to_string_lossy().into_owned(),
+                    script: script.to_string_lossy().into_owned(),
+                    model: model.to_string_lossy().into_owned(),
+                    input: inp.to_string_lossy().into_owned(),
+                    output: out.to_string_lossy().into_owned(),
+                    timeout_secs: 180,
+                });
+                let done = matches!(self.call_worker(job, Duration::from_secs(200)), Outcome::Done { .. });
+                let res = if done { image::open(&out).ok().map(|i| i.to_rgba8()) } else { None };
+                let _ = std::fs::remove_file(&inp);
+                let _ = std::fs::remove_file(&out);
+                if let Some(rgba) = res {
+                    return (rgba, "isnet".into());
+                }
+            }
+        }
+        let mut cut = crate::postprocess::remove_background(rgb, tolerance, true);
+        crate::postprocess::clean_alpha(&mut cut, 2);
+        (cut, "color-key (tylko jednolite tło; zainstaluj setup-3d.ps1 dla modelu segmentacji)".into())
     }
 
     fn model3d_paths(&self) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
@@ -713,6 +771,7 @@ impl Core {
                     mode: Some("draft".into()),
                     width: Some(768),
                     height: Some(768),
+                    transparent: Some(true),
                     seed: req.seed,
                     model: req.model.clone(),
                     tags,
@@ -724,8 +783,13 @@ impl Core {
         };
         let dir = Path::new(&asset.image_path).parent().unwrap().to_path_buf();
 
-        let rgb = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
-        let mut cut = crate::postprocess::remove_background(&rgb, req.alpha_tolerance.unwrap_or(40.0), true);
+        // zasób z przezroczystym tłem ma już maskę; inny obraz wycinamy tą samą metodą co `transparent`
+        let mut cut = if asset.transparent {
+            image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgba8()
+        } else {
+            let rgb = image::open(&asset.image_path).map_err(|e| e.to_string())?.to_rgb8();
+            self.cutout_rgba(&rgb, &dir, req.alpha_tolerance.unwrap_or(40.0)).0
+        };
         crate::postprocess::clean_alpha(&mut cut, 2);
         let fg = cut.pixels().filter(|p| p.0[3] > 8).count() as f32 / (cut.width() * cut.height()) as f32;
         if !(0.02..=0.9).contains(&fg) {
@@ -841,6 +905,16 @@ impl Core {
             }
         }
 
+        let mut transparent = req.transparent.unwrap_or(false);
+        if transparent && req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture")) {
+            warnings.push("transparent pominięte dla stylu texture (tekstura wypełnia cały kadr)".into());
+            transparent = false;
+        }
+        if transparent && !prompt.to_lowercase().contains("background") {
+            // wycinanie działa najlepiej na wyraźnie oddzielonym obiekcie
+            prompt.push_str(", isolated on a plain white background, no shadow, no floor");
+        }
+
         // Brakująca LoRA jest po cichu pomijana przez sd (CLI i serwer): użytkownik ma o tym wiedzieć.
         {
             let lora_dir = self.cfg.models_dir.join("loras");
@@ -933,7 +1007,24 @@ impl Core {
         };
 
         // Weryfikacja i miniatura; uszkodzony PNG to błąd, nie sukces.
-        let img = image::open(&image_path).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?;
+        let mut img = image::open(&image_path).map_err(|e| format!("wynik nie jest poprawnym obrazem: {e}"))?;
+
+        // Bez tła: oryginał zostaje jako source.png, a image.png dostaje kanał alfa. Nieudane wycięcie nie psuje
+        // generacji: zostaje obraz z tłem i ostrzeżenie.
+        let (mut has_alpha, mut source_path, mut cutout) = (false, None, None);
+        if transparent {
+            let (rgba, method) = self.cutout_rgba(&img.to_rgb8(), &dir, 40.0);
+            let fg = rgba.pixels().filter(|p| p.0[3] > 8).count() as f32 / (rgba.width() * rgba.height()) as f32;
+            if (0.005..=0.97).contains(&fg) {
+                let source = dir.join("source.png");
+                std::fs::rename(&image_path, &source).map_err(|e| e.to_string())?;
+                rgba.save(&image_path).map_err(|e| e.to_string())?;
+                img = image::DynamicImage::ImageRgba8(rgba);
+                (has_alpha, source_path, cutout) = (true, Some(source.to_string_lossy().into_owned()), Some(method));
+            } else {
+                warnings.push(format!("nie udało się wyciąć tła (obiekt zajmuje {:.0}% kadru, metoda {method}); zostawiono obraz z tłem. Spróbuj prompta z jednym obiektem lub innego seeda", fg * 100.0));
+            }
+        }
         let thumb_path = dir.join("thumb.png");
         img.thumbnail(256, 256).save(&thumb_path).map_err(|e| e.to_string())?;
 
@@ -954,6 +1045,8 @@ impl Core {
             thumb_path: thumb_path.to_string_lossy().into_owned(),
             pbr: Default::default(),
             mesh: Default::default(),
+            transparent: has_alpha,
+            source_path,
             tags: req.tags,
             parent_id: req.parent_id,
             refs: references,
@@ -965,7 +1058,7 @@ impl Core {
                 asset.id
             )
         });
-        Ok(GenReply { asset, it_per_s, secs, warnings, next_step, engine })
+        Ok(GenReply { asset, it_per_s, secs, warnings, next_step, engine, cutout })
     }
 }
 
@@ -983,7 +1076,7 @@ mod tests {
         Asset {
             id: id.into(), created: 1, prompt: "p".into(), negative: String::new(), style: None, mode: "draft".into(), model: "m".into(),
             seed: 1, width: 8, height: 8, steps: 1, cfg: 1.0, image_path: String::new(), thumb_path: String::new(),
-            pbr: Default::default(), mesh: Default::default(), tags: vec![], parent_id: None, refs: vec![],
+            pbr: Default::default(), mesh: Default::default(), transparent: false, source_path: None, tags: vec![], parent_id: None, refs: vec![],
         }
     }
 

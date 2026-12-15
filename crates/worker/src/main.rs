@@ -42,6 +42,8 @@ fn run(job: Job, pool: &mut server::Pool) -> Outcome {
             pool.release_gpu(u.timeout_secs);
             upscale(u)
         }
+        // wycinanie tła idzie na CPU (ONNX Runtime): nie rusza VRAM, serwer obrazów może dalej działać
+        Job::Cutout(c) => cutout(c),
         Job::Mesh3d(m) => {
             pool.release_gpu(m.timeout_secs);
             mesh3d(m)
@@ -177,6 +179,21 @@ fn exec_raw(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Result<(Stri
         return Err(err(kind, format!("proces zakończył z kodem {:?}\n{tail}", status.code())));
     }
     Ok((log, secs))
+}
+
+fn cutout(c: CutoutJob) -> Outcome {
+    for p in [&c.python, &c.script, &c.model, &c.input] {
+        if !std::path::Path::new(p).is_file() {
+            return err("sd_failed", format!("brak pliku: {p} (uruchom setup-3d.ps1)"));
+        }
+    }
+    let _ = std::fs::remove_file(&c.output);
+    let mut cmd = Command::new(&c.python);
+    cmd.args(["-u", &c.script, "--input", &c.input, "--output", &c.output, "--model", &c.model]).env("PYTHONIOENCODING", "utf-8");
+    match exec_raw(cmd, &c.output, c.timeout_secs) {
+        Ok((_, secs)) => Outcome::Done { out_path: c.output, secs, it_per_s: None, engine: "isnet".into() },
+        Err(e) => e,
+    }
 }
 
 fn mesh3d(m: Mesh3dJob) -> Outcome {

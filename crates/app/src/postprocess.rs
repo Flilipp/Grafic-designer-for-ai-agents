@@ -138,6 +138,17 @@ pub fn remove_background(img: &RgbImage, tolerance: f32, strip_shadows: bool) ->
     })
 }
 
+/// Łączy kolory `rgb` z kanałem alfa z `alpha_src` (skalowanym do rozmiaru `rgb`). Do upscalu zasobów z przezroczystym tłem:
+/// ESRGAN powiększa tylko RGB, alfa jest skalowana osobno.
+pub fn apply_alpha_resized(rgb: &RgbImage, alpha_src: &RgbaImage) -> RgbaImage {
+    let a = GrayImage::from_fn(alpha_src.width(), alpha_src.height(), |x, y| Luma([alpha_src.get_pixel(x, y).0[3]]));
+    let a = if a.dimensions() == rgb.dimensions() { a } else { image::imageops::resize(&a, rgb.width(), rgb.height(), image::imageops::FilterType::Lanczos3) };
+    RgbaImage::from_fn(rgb.width(), rgb.height(), |x, y| {
+        let p = rgb.get_pixel(x, y).0;
+        Rgba([p[0], p[1], p[2], a.get_pixel(x, y).0[0]])
+    })
+}
+
 /// Czyści maskę obiektu: otwarcie morfologiczne (usuwa cienkie wypustki i drobinki cienia mniejsze niż ~2r px),
 /// potem zostaje tylko największy spójny kawałek. Alfa pikseli, które zostają, nie jest zmieniana.
 pub fn clean_alpha(img: &mut RgbaImage, r: u32) {
@@ -251,6 +262,24 @@ mod tests {
         assert_eq!(out.get_pixel(0, 0).0[3], 0);
         assert_eq!(out.get_pixel(20, 20).0[3], 255);
         assert_eq!(out.get_pixel(32, 32).0[3], 255, "biel otoczona obiektem nie jest tłem");
+    }
+
+    #[test]
+    fn alpha_survives_resizing() {
+        // maska 16x16 z obiektem 6x6 pośrodku, powiększana 4x (jak po upscalu ESRGAN)
+        let mut small = RgbaImage::from_pixel(16, 16, Rgba([10, 20, 30, 0]));
+        for y in 5..11 {
+            for x in 5..11 {
+                small.put_pixel(x, y, Rgba([10, 20, 30, 255]));
+            }
+        }
+        let big_rgb = RgbImage::from_pixel(64, 64, Rgb([200, 100, 50]));
+        let out = apply_alpha_resized(&big_rgb, &small);
+        assert_eq!(out.dimensions(), (64, 64));
+        assert_eq!(out.get_pixel(0, 0).0, [200, 100, 50, 0], "daleki róg przezroczysty, kolory ze zwiększonego RGB");
+        assert_eq!(out.get_pixel(32, 32).0[3], 255, "środek kryjący");
+        let stray = out.pixels().filter(|p| p.0[3] > 0 && p.0[3] < 255).count();
+        assert!(stray < 64 * 64 / 3, "półprzezroczyste tylko przy brzegu ({stray} px)");
     }
 
     #[test]
