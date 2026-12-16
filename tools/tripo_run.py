@@ -79,6 +79,7 @@ ap.add_argument("--threshold", type=float, default=25.0, help="próg gęstości 
 ap.add_argument("--faces", type=int, default=0, help="docelowa liczba trójkątów (0 = bez redukcji)")
 ap.add_argument("--texture-res", type=int, default=0, help="rozdzielczość tekstury (0 = kolory wierzchołków)")
 ap.add_argument("--no-normal-map", dest="normal_map", action="store_false", help="bez mapy normalnych wypalonej z gęstej siatki")
+ap.add_argument("--no-level", dest="level", action="store_false", help="bez prostowania pochylonych brył pudełkowatych")
 ap.add_argument("--foreground-ratio", type=float, default=0.85)
 a = ap.parse_args()
 SIGMA, OPEN_R, CLOSE_R = a.smooth_sigma, a.open_radius, a.close_radius
@@ -356,6 +357,24 @@ import trimesh  # noqa: E402
 rot = trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
 mesh.apply_transform(rot)
 
+# TripoSR zakłada widok z przodu, a obrazy z generatora są robione z lekkiej góry (~20 stopni), więc bryłowate obiekty
+# (skrzynie, kubki) wychodzą pochylone. Wyrównujemy oś głównej bryły otaczającej najbliższą pionowi, ale tylko dla brył
+# "bryłowatych" (objętość/OBB > 0,45, nie kula) i pochylenia < 35 stopni: organiczne (jabłko, lis, postać) zostają bez zmian.
+leveled = 0.0
+if a.level:
+    box = mesh.bounding_box_oriented
+    R = box.primitive.transform[:3, :3]
+    k = int(np.argmax(np.abs(R[1])))  # kolumna najbliższa osi Y (R[1] = składowa Y każdej osi)
+    ax = R[:, k] * (1.0 if R[1, k] > 0 else -1.0)
+    tilt = float(np.degrees(np.arccos(np.clip(ax[1], -1, 1))))
+    ext = box.primitive.extents
+    # kula (jabłko) nie ma wyróżnionej osi: min/max wymiarów OBB blisko 1 = pomijamy
+    if abs(mesh.volume) / box.volume > 0.45 and ext.min() / ext.max() < 0.9 and 0.5 < tilt < 35:
+        fix = trimesh.geometry.align_vectors(ax, [0.0, 1.0, 0.0])
+        mesh.apply_transform(fix)
+        rot = fix @ rot
+        leveled = round(tilt, 1)
+
 flipped = mesh.volume < 0
 if flipped:  # odwrócone ściany po zmianie marching cubes
     mesh.invert()
@@ -382,6 +401,7 @@ print("RESULT " + json.dumps({
     "taubin": a.taubin,
     "close_radius": a.close_radius,
     "has_normals": True,
+    "leveled_deg": leveled,
     "normal_map": nm_img is not None,
     "texture_res": a.texture_res,
 }))
