@@ -267,7 +267,7 @@ fn model3d(core: &Core) -> TestResult {
     );
     let job = Job::Mesh3d(Mesh3dJob {
         python: python.to_string_lossy().into(), script: script.to_string_lossy().into(), repo: repo.to_string_lossy().into(), hf_home: hf.to_string_lossy().into(),
-        input: input.to_string_lossy().into(), out_dir: dir.join("mesh").to_string_lossy().into(), mc_resolution: 128, faces: 5000, texture_res: 512, timeout_secs: 600,
+        input: input.to_string_lossy().into(), out_dir: dir.join("mesh").to_string_lossy().into(), mc_resolution: 128, faces: 5000, texture_res: 512, threshold: None, timeout_secs: 600,
     });
     match core.call_worker(job, Duration::from_secs(660)) {
         Outcome::Mesh { out_dir, stats, secs } => {

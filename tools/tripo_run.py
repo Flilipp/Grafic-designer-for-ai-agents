@@ -75,8 +75,10 @@ ap.add_argument("--smooth-sigma", type=float, default=1.5, help="rozmycie pola g
 ap.add_argument("--taubin", type=int, default=15, help="iteracje wygładzania Taubina (bez kurczenia bryły; 0 = wyłączone)")
 ap.add_argument("--close-radius", type=int, default=3, help="domknięcie morfologiczne pola w voxelach: zamyka szczeliny (0 = wyłączone)")
 ap.add_argument("--open-radius", type=int, default=0, help="otwarcie morfologiczne pola w voxelach (0 = wyłączone)")
+ap.add_argument("--threshold", type=float, default=25.0, help="próg gęstości marching cubes (TripoSR: 25; niżej = grubsza bryła)")
 ap.add_argument("--faces", type=int, default=0, help="docelowa liczba trójkątów (0 = bez redukcji)")
 ap.add_argument("--texture-res", type=int, default=0, help="rozdzielczość tekstury (0 = kolory wierzchołków)")
+ap.add_argument("--no-normal-map", dest="normal_map", action="store_false", help="bez mapy normalnych wypalonej z gęstej siatki")
 ap.add_argument("--foreground-ratio", type=float, default=0.85)
 a = ap.parse_args()
 SIGMA, OPEN_R, CLOSE_R = a.smooth_sigma, a.open_radius, a.close_radius
@@ -106,7 +108,7 @@ model.to(device)
 textured = a.texture_res > 0
 
 
-def bake_texture(mesh, model, scene_code, res, raw_verts=None):
+def bake_texture(mesh, model, scene_code, res, raw_verts=None, attrs=None):
     """UV przez xatlas, pozycje powierzchni rastrowane do atlasu (numpy), kolor z pola TripoSR odpytany na GPU."""
     import xatlas
     from scipy import ndimage
@@ -124,6 +126,9 @@ def bake_texture(mesh, model, scene_code, res, raw_verts=None):
 
     pos = np.zeros((res, res, 3), np.float32)
     mask = np.zeros((res, res), bool)
+    # attrs: opcjonalne atrybuty wierzchołków (po vmap), interpolowane do texeli razem z pozycją (do mapy normalnych)
+    vattrs = None if attrs is None else attrs(vmap, faces, uvs, verts)
+    tattrs = None if vattrs is None else [np.zeros((res, res, x.shape[1]), np.float32) for x in vattrs]
     px = uvs.astype(np.float64) * res  # kolumna = u, wiersz = v (obrót pionowy przy zapisie)
     for f in faces:
         t = px[f]
@@ -144,6 +149,10 @@ def bake_texture(mesh, model, scene_code, res, raw_verts=None):
             continue
         p = w0[..., None] * verts[f[0]] + w1[..., None] * verts[f[1]] + w2[..., None] * verts[f[2]]
         pos[y0:y1, x0:x1][ins] = p[ins]
+        if vattrs is not None:
+            for ta, va in zip(tattrs, vattrs):
+                q = w0[..., None] * va[f[0]] + w1[..., None] * va[f[1]] + w2[..., None] * va[f[2]]
+                ta[y0:y1, x0:x1][ins] = q[ins]
         mask[y0:y1, x0:x1] |= ins
 
     pts = pos[mask]
@@ -165,7 +174,52 @@ def bake_texture(mesh, model, scene_code, res, raw_verts=None):
     # pady poza wyspami: najbliższy pokryty piksel (bez szwów przy mipmapach i filtrowaniu)
     idx = ndimage.distance_transform_edt(~mask, return_distances=False, return_indices=True)
     tex = tex[idx[0], idx[1]]
-    return vmap, faces, uvs, (tex * 255).astype(np.uint8)
+    return vmap, faces, uvs, (tex * 255).astype(np.uint8), (pos, mask, tattrs)
+
+
+def vertex_tangents(verts, faces, uvs, nrm):
+    """Styczne z pochodnych UV (jak w glTF/MikkTSpace), ortogonalizowane do normalnej; w = znak lustra (bitangent = N x T * w)."""
+    p0, p1, p2 = (verts[faces[:, k]] for k in range(3))
+    d1, d2 = uvs[faces[:, 1]] - uvs[faces[:, 0]], uvs[faces[:, 2]] - uvs[faces[:, 0]]
+    e1, e2 = p1 - p0, p2 - p0
+    den = d1[:, 0] * d2[:, 1] - d2[:, 0] * d1[:, 1]
+    r = np.where(np.abs(den) > 1e-12, 1.0 / np.where(den == 0, 1, den), 0.0)[:, None]
+    T = (e1 * d2[:, 1:2] - e2 * d1[:, 1:2]) * r
+    B = (e2 * d1[:, 0:1] - e1 * d2[:, 0:1]) * r
+    tan, bit = np.zeros_like(verts), np.zeros_like(verts)
+    for k in range(3):
+        np.add.at(tan, faces[:, k], T)
+        np.add.at(bit, faces[:, k], B)
+    tan -= nrm * (nrm * tan).sum(1, keepdims=True)
+    ln = np.linalg.norm(tan, axis=1, keepdims=True)
+    alt = np.cross(nrm, [0.0, 0.0, 1.0]) + np.cross(nrm, [1.0, 0.0, 0.0]) * 1e-3  # zdegenerowane UV: dowolna styczna
+    tan = np.where(ln > 1e-8, tan / np.maximum(ln, 1e-12), alt / np.maximum(np.linalg.norm(alt, axis=1, keepdims=True), 1e-12))
+    w = np.where((np.cross(nrm, tan) * bit).sum(1) < 0, -1.0, 1.0)
+    return tan.astype(np.float32), w.astype(np.float32)
+
+
+def bake_normal_map(res, pos, mask, tn, tt, dense, dense_n):
+    """Mapa normalnych w przestrzeni stycznej: normalna GĘSTEJ siatki (najbliższy wierzchołek) w układzie TBN siatki zredukowanej."""
+    from scipy import ndimage
+    from scipy.spatial import cKDTree
+
+    pts = pos[mask]
+    _, nn = cKDTree(dense.vertices).query(pts)
+    d = dense_n[nn]
+    N = tn[mask]
+    N /= np.maximum(np.linalg.norm(N, axis=1, keepdims=True), 1e-12)
+    T = tt[mask, :3]
+    T = T - N * (N * T).sum(1, keepdims=True)
+    T /= np.maximum(np.linalg.norm(T, axis=1, keepdims=True), 1e-12)
+    B = np.cross(N, T) * tt[mask, 3:4]
+    out = np.stack([(d * T).sum(1), (d * B).sum(1), (d * N).sum(1)], axis=1)
+    out /= np.maximum(np.linalg.norm(out, axis=1, keepdims=True), 1e-12)
+    img = np.zeros((res, res, 3), np.float32)
+    img[..., 2] = 1.0
+    img[mask] = out
+    idx = ndimage.distance_transform_edt(~mask, return_distances=False, return_indices=True)
+    img = img[idx[0], idx[1]]
+    return Image.fromarray(((img * 0.5 + 0.5) * 255).round().astype(np.uint8)).transpose(Image.FLIP_TOP_BOTTOM)
 
 
 raw_verts = None
@@ -174,9 +228,9 @@ with torch.no_grad():
     if textured:
         # surowa siatka (bez wygładzania i domykania) służy wyłącznie jako źródło pozycji do odpytania kolorów
         SIGMA, OPEN_R, CLOSE_R = 0.0, 0, 0
-        raw_verts = np.asarray(model.extract_mesh(codes, False, resolution=a.mc_resolution)[0].vertices, dtype=np.float32)
+        raw_verts = np.asarray(model.extract_mesh(codes, False, resolution=a.mc_resolution, threshold=a.threshold)[0].vertices, dtype=np.float32)
         SIGMA, OPEN_R, CLOSE_R = a.smooth_sigma, a.open_radius, a.close_radius
-    mesh = model.extract_mesh(codes, not textured, resolution=a.mc_resolution)[0]
+    mesh = model.extract_mesh(codes, not textured, resolution=a.mc_resolution, threshold=a.threshold)[0]
 
 # Wygładzanie Taubina na gęstej siatce (przed redukcją): usuwa chropowatość, a nie zmniejsza bryły jak zwykły Laplace
 if a.taubin > 0:
@@ -197,8 +251,9 @@ if len(parts) > 1:
         mesh = _tm_.util.concatenate(keep)
 print("komponenty:", len(parts), "odrzucone:", dropped, file=sys.stderr)
 
+dense = None
 if a.faces and len(mesh.faces) > a.faces:
-    orig = mesh
+    orig = dense = mesh
     mesh = orig.simplify_quadric_decimation(face_count=a.faces)
     if not textured:
         from scipy.spatial import cKDTree
@@ -206,21 +261,94 @@ if a.faces and len(mesh.faces) > a.faces:
         _, idx = cKDTree(orig.vertices).query(mesh.vertices)  # kolory wierzchołków z najbliższych punktów oryginału
         mesh.visual.vertex_colors = orig.visual.vertex_colors[idx]
 
+# Dziury po marching cubes / redukcji: łatamy małe otwory (duże, celowe, jak ucho kubka, zostają). Kolory wierzchołków
+# (tryb bez tekstury) łatka bierze z istniejących wierzchołków, więc nic nie trzeba przeliczać.
+mesh.merge_vertices()
+import trimesh  # noqa: E402
+import trimesh.repair  # noqa: E402
+
+def fill_big_holes(m):
+    """trimesh.repair.fill_holes łata tylko dziury 3-4 krawędziowe; resztę zamykamy wachlarzem do środka pętli brzegowej."""
+    from scipy.sparse import coo_matrix
+    from scipy.sparse.csgraph import connected_components
+
+    f = np.asarray(m.faces)
+    e = np.vstack([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]])
+    _, inv, cnt = np.unique(np.sort(e, axis=1), axis=0, return_inverse=True, return_counts=True)
+    b = e[cnt[inv.ravel()] == 1]
+    if len(b) == 0:
+        return m
+    n = len(m.vertices)
+    _, lab = connected_components(coo_matrix((np.ones(len(b)), (b[:, 0], b[:, 1])), shape=(n, n)), directed=False)
+    verts, new = [np.asarray(m.vertices)], []
+    cols = None if textured else np.asarray(m.visual.vertex_colors)
+    extra = []
+    for k, l in enumerate(np.unique(lab[b[:, 0]])):
+        sel = b[lab[b[:, 0]] == l]
+        ids = np.unique(sel)
+        verts.append(np.asarray(m.vertices)[ids].mean(0, keepdims=True))
+        new += [[bb, aa, n + k] for aa, bb in sel]  # odwrotny kierunek krawędzi niż istniejąca ściana
+        if cols is not None:
+            extra.append(cols[ids].mean(0))
+    out = trimesh.Trimesh(np.vstack(verts), np.vstack([f, np.array(new)]), process=False)
+    if cols is not None:
+        out.visual.vertex_colors = np.vstack([cols, np.array(extra).round().astype(np.uint8)])
+    return out
+
+
+def bad_faces(m):
+    _, inv, cnt = np.unique(m.edges_sorted, axis=0, return_inverse=True, return_counts=True)
+    return (cnt[inv.ravel()] > 2).reshape(-1, 3).any(axis=1)
+
+
+# krawędzie wspólne dla > 2 ścian (dwa kawałki stykające się krawędzią) psują szczelność i UV: usuwamy te ściany i łatamy
+for _ in range(8):  # łatka potrafi sama dać nową krawędź nieregularną, więc kilka przebiegów
+    bad = bad_faces(mesh)
+    if bad.any():
+        mesh.update_faces(~bad)
+        mesh.remove_unreferenced_vertices()
+    trimesh.repair.fill_holes(mesh)
+    mesh = fill_big_holes(mesh)
+    if not bad_faces(mesh).any() and mesh.is_watertight:
+        break
+    if _ >= 1:
+        # uparte miejsca (np. ściśnięta pętla brzegowa): wycinamy też ściany przy brzegu i łatamy większy otwór
+        _, inv, cnt = np.unique(mesh.edges_sorted, axis=0, return_inverse=True, return_counts=True)
+        edge_bad = (cnt[inv.ravel()] != 2).reshape(-1, 3)
+        touch = np.zeros(len(mesh.vertices), bool)
+        touch[mesh.faces[edge_bad.any(axis=1)].ravel()] = True
+        drop = touch[mesh.faces].any(axis=1)
+        if 0 < drop.sum() < 0.02 * len(mesh.faces):
+            mesh.update_faces(~drop)
+            mesh.remove_unreferenced_vertices()
+
 # Gładkie normalne z siatki scalonej po pozycji (przed rozcięciem szwów UV). Bez nich Blender i silniki gier liczą normalne
 # płasko, per trójkąt, i nawet gładka siatka wygląda jak zbiór fasetek.
 normals_src = np.asarray(mesh.vertex_normals).copy()
 
-tex_img = None
+tex_img = nm_img = None
 if textured:  # bake w układzie pola (przed obrotem do Y-up)
     import trimesh
 
-    vmap, faces, uvs, tex = bake_texture(mesh, model, codes[0], a.texture_res, raw_verts)
+    sgn = -1.0 if mesh.volume < 0 else 1.0  # siatka z odwróconymi ścianami ma normalne do środka; ta sama orientacja w gęstej
+    want_nm = dense is not None and a.normal_map
+
+    def _attrs(vmap, faces, uvs, verts):
+        n = (normals_src[vmap] * sgn).astype(np.float32)
+        t, w = vertex_tangents(verts, faces, uvs, n)
+        return [n, np.concatenate([t, w[:, None]], axis=1)]
+
+    vmap, faces, uvs, tex, (bpos, bmask, battrs) = bake_texture(mesh, model, codes[0], a.texture_res, raw_verts, _attrs if want_nm else None)
     normals_src = normals_src[vmap]
     tex_img = Image.fromarray(tex).transpose(Image.FLIP_TOP_BOTTOM)  # wiersz 0 = góra obrazu
-    mesh = trimesh.Trimesh(
-        vertices=mesh.vertices[vmap], faces=faces,
-        visual=trimesh.visual.TextureVisuals(uv=uvs, image=tex_img), process=False,
-    )
+    # Materiał jawnie: domyślny SimpleMaterial dawał baseColorFactor 0.4 (tekstura 60% ciemniejsza) i brak metallicFactor,
+    # czyli wg glTF metal = 1.0 (model wyglądał na ciemny, metaliczny).
+    visual = trimesh.visual.TextureVisuals(uv=uvs, material=trimesh.visual.material.PBRMaterial(
+        baseColorTexture=tex_img, baseColorFactor=[255, 255, 255, 255], metallicFactor=0.0, roughnessFactor=0.9))
+    if want_nm:
+        nm_img = bake_normal_map(a.texture_res, bpos, bmask, battrs[0], battrs[1], dense, np.asarray(dense.vertex_normals) * sgn)
+        visual.material.normalTexture = nm_img
+    mesh = trimesh.Trimesh(vertices=mesh.vertices[vmap], faces=faces, visual=visual, process=False)
 
 # TripoSR zwraca Z jako górę; glTF/OBJ w silnikach gier oczekują Y w górę
 import trimesh  # noqa: E402
@@ -238,10 +366,12 @@ mesh.export(os.path.join(a.out_dir, "model.glb"), include_normals=True)
 mesh.export(os.path.join(a.out_dir, "model.obj"), include_normals=True)
 if tex_img is not None:
     tex_img.save(os.path.join(a.out_dir, "texture.png"))
+if nm_img is not None:
+    nm_img.save(os.path.join(a.out_dir, "normal.png"))
 print("RESULT " + json.dumps({
     "vertices": int(len(mesh.vertices)),
     "faces": int(len(mesh.faces)),
-    "watertight": bool(mesh.is_watertight),
+    "watertight": bool(trimesh.Trimesh(mesh.vertices, mesh.faces, process=True).is_watertight),  # po scaleniu szwów UV
     "bounds": mesh.bounds.round(3).tolist(),
     "secs": round(time.time() - t0, 1),
     "device": device,
@@ -252,5 +382,6 @@ print("RESULT " + json.dumps({
     "taubin": a.taubin,
     "close_radius": a.close_radius,
     "has_normals": True,
+    "normal_map": nm_img is not None,
     "texture_res": a.texture_res,
 }))

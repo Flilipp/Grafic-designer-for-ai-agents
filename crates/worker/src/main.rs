@@ -207,6 +207,7 @@ fn mesh3d(m: Mesh3dJob) -> Outcome {
     let mut cmd = Command::new(&m.python);
     cmd.args(["-u", &m.script, "--input", &m.input, "--out-dir", &m.out_dir, "--repo", &m.repo])
         .args(["--mc-resolution", &m.mc_resolution.to_string(), "--faces", &m.faces.to_string(), "--texture-res", &m.texture_res.to_string()])
+        .args(m.threshold.map(|t| ["--threshold".to_string(), t.to_string()]).into_iter().flatten())
         .env("HF_HOME", &m.hf_home)
         .env("HF_HUB_OFFLINE", "1") // wagi są w cache po setup-3d.ps1: bez zapytań sieciowych przy każdym uruchomieniu
         .env("PYTHONIOENCODING", "utf-8");

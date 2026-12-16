@@ -56,6 +56,9 @@ Siatka ma oś Y w górę (jak glTF). Tekstura: UV z `xatlas`, kolor odpytywany z
 Surowy wynik TripoSR (marching cubes na zaszumionym polu gęstości) jest zmięty, więc przed zapisem siatka jest oczyszczana:
 - rozdzielczość marching cubes 384 (parametr `resolution`), rozmycie gaussowskie pola gęstości (σ = 1,5 voxela), domknięcie morfologiczne pola (zamyka wąskie szczeliny, np. między pokrywą a korpusem) i wygładzanie Taubina (15 iteracji, nie kurczy bryły), dopiero potem redukcja do `faces` trójkątów;
 - **GLB i OBJ zawierają gładkie normalne** (liczone na siatce scalonej po pozycji, więc bez pęknięć na szwach UV). Bez nich Blender i silniki gier cieniują płasko, per trójkąt, i nawet dobra siatka wygląda jak zbiór fasetek. Wcześniejsze eksporty miały ten błąd;
+- **mapa normalnych** (`normal.png`, w GLB jako `normalTexture`, tylko gdy siatka została zredukowana): normalne gęstej siatki sprzed redukcji w przestrzeni stycznej siatki końcowej. Przywraca gładkość zgubioną przy redukcji do `faces`, ale nie doda detali, których nie ma w geometrii (deski i nity siedzą w teksturze). Wyłączenie: `--no-normal-map`;
+- materiał GLB jest jawny (kolor bazowy 1.0, metaliczność 0). Wcześniej domyślny materiał trimesh dawał teksturę 60% ciemniejszą i metal = 1.0, więc modele w Blenderze wyglądały na ciemne i metaliczne;
+- **próg gęstości** (`threshold`, domyślnie 25; MCP `generate_model_3d` i `--threshold`): błyszczące, nasycone obiekty (np. czerwone jabłko) potrafią wyjść wydrążone lub chude, bo pole gęstości TripoSR jest dla nich niskie. Obniż do 3-10, wtedy bryła się wypełnia (kosztem drobnych dołków i bledszego koloru; siatka bywa wtedy nieszczelna);
 - oderwane fragmenty znikają, a siatka jest zorientowana Y w górę.
 Parametry skryptu `tools/tripo_run.py` (`--smooth-sigma`, `--taubin`, `--close-radius`, `--open-radius`) można zmienić; czas generowania to około 20-25 s.
 

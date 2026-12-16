@@ -267,6 +267,8 @@ pub struct Model3dRequest {
     pub faces: Option<u32>,
     /// rozdzielczość marching cubes 64..512 (domyślnie 384)
     pub resolution: Option<u32>,
+    /// próg gęstości marching cubes (domyślnie 25); obniż (np. 3-10), gdy bryła wychodzi chuda lub wydrążona
+    pub threshold: Option<f32>,
     /// rozdzielczość tekstury 256..4096 (domyślnie 1024); 0 = kolory wierzchołków zamiast tekstury
     pub texture_res: Option<u32>,
     /// tolerancja wycinania tła (domyślnie 40; cienie neutralne i jasne są usuwane osobno)
@@ -823,6 +825,7 @@ impl Core {
             mc_resolution: req.resolution.unwrap_or(384).clamp(64, 512),
             faces: req.faces.unwrap_or(20000),
             texture_res: match req.texture_res.unwrap_or(1024) { 0 => 0, n => n.clamp(256, 4096) },
+            threshold: req.threshold.map(|t| t.clamp(0.5, 100.0)),
             timeout_secs: 900,
         });
         let (stats, secs) = match self.call_worker(job, Duration::from_secs(960)) {

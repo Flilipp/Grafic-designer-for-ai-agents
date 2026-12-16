@@ -62,6 +62,8 @@ pub struct Mesh3dJob {
     pub faces: u32,
     /// rozdzielczość tekstury; 0 = kolory wierzchołków
     pub texture_res: u32,
+    /// próg gęstości marching cubes (None = domyślny 25); niżej = grubsza bryła, np. dla błyszczących, nasyconych obiektów
+    pub threshold: Option<f32>,
     pub timeout_secs: u64,
 }
 
