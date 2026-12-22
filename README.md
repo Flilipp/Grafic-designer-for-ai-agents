@@ -55,6 +55,7 @@ Modele do animacji i wariantów pobiera (po zgodzie) skrypt, razem około 25 GB.
 ```powershell
 powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1                  # -ListOnly = tylko lista
 powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Only animation  # albo: variants
+powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           # mało miejsca: animacje 8,5 GB, warianty 5,3 GB
 ```
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
 

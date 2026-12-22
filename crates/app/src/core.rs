@@ -1232,6 +1232,8 @@ mod tests {
         assert_eq!(flux1_vae(&all[1..]), None, "VAE innych modeli nie pasuje do FLUX.1");
         let a = klein_args(&mi("checkpoint", "flux-2-klein-4b-Q8_0"), &all).unwrap();
         assert_eq!(a, ["--diffusion-model", "flux-2-klein-4b-Q8_0.x", "--vae", "flux2-vae.x", "--llm", "qwen_3_4b.x"]);
+        let small = [mi("vae", "flux2-vae"), mi("text_encoder", "Qwen3-4B-Q4_K_M")];
+        assert!(klein_args(&mi("checkpoint", "flux-2-klein-4b-Q4_0"), &small).is_ok(), "mniejsze pliki z -Small");
         assert!(klein_args(&mi("checkpoint", "flux-2-klein-9b"), &all).is_err(), "9B potrzebuje Qwen3 8B");
         assert!(is_flux2_klein("FLUX.2-klein-4B") && !is_flux2_klein("flux1-schnell-Q4") && !is_flux2_klein("flux-3-image-klein"));
     }

@@ -1,6 +1,7 @@
 ﻿# Pobiera modele do zestawów gier: Wan 2.2 TI2V 5B (animacje) i FLUX.2 klein 4B (warianty obiektu). Pyta o zgodę.
+# -Small: mocniej skompresowane modele (animacje ok. 8,5 GB, warianty ok. 5,3 GB), trochę niższa jakość.
 # -Only animation | variants: tylko jedna część. -ListOnly: tylko pokazuje, co by pobrał.
-param([ValidateSet('all', 'animation', 'variants')][string]$Only = 'all', [switch]$ListOnly, [switch]$Yes)
+param([ValidateSet('all', 'animation', 'variants')][string]$Only = 'all', [switch]$Small, [switch]$ListOnly, [switch]$Yes)
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue' # pasek postępu wielokrotnie spowalnia duże pobierania w PowerShell 5
 $models = Join-Path $PSScriptRoot 'dist\models'
@@ -12,7 +13,15 @@ $files = @(
   @{ Part = 'variants';  Dir = 'checkpoints';   GB = 4.3;  Url = "$hf/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q8_0.gguf" },
   @{ Part = 'variants';  Dir = 'vae';           GB = 0.34; Url = "$hf/Comfy-Org/flux2-klein-4B/resolve/main/split_files/vae/flux2-vae.safetensors" },
   @{ Part = 'variants';  Dir = 'text_encoders'; GB = 8.0;  Url = "$hf/Comfy-Org/flux2-klein-4B/resolve/main/split_files/text_encoders/qwen_3_4b.safetensors" }
-) | Where-Object { $Only -eq 'all' -or $_.Part -eq $Only }
+)
+if ($Small) {
+  # mniejsze odpowiedniki największych plików; oba VAE zostają te same
+  $files[0].GB = 3.43; $files[0].Url = "$hf/QuantStack/Wan2.2-TI2V-5B-GGUF/resolve/main/Wan2.2-TI2V-5B-Q4_K_M.gguf"
+  $files[2].GB = 3.66; $files[2].Url = "$hf/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q4_K_M.gguf"
+  $files[3].GB = 2.46; $files[3].Url = "$hf/leejet/FLUX.2-klein-4B-GGUF/resolve/main/flux-2-klein-4b-Q4_0.gguf"
+  $files[5].GB = 2.5;  $files[5].Url = "$hf/unsloth/Qwen3-4B-GGUF/resolve/main/Qwen3-4B-Q4_K_M.gguf"
+}
+$files = $files | Where-Object { $Only -eq 'all' -or $_.Part -eq $Only }
 
 $todo = @()
 foreach ($f in $files) {
