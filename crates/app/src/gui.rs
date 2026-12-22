@@ -6,6 +6,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
 #[derive(PartialEq)]
 enum Tab {
     Generate,
+    GameSets,
     Library,
     Diagnostics,
     Settings,
@@ -15,6 +16,8 @@ enum Tab {
 struct Cache {
     at: std::time::Instant,
     checkpoints: Vec<String>,
+    animation: bool,
+    variants: bool,
     styles: Vec<String>,
     assets: Vec<crate::core::Asset>,
     model3d: bool,
@@ -25,6 +28,8 @@ impl Cache {
         Cache {
             at: std::time::Instant::now(),
             checkpoints: core.list_models().into_iter().filter(|m| m.kind == "checkpoint").map(|m| m.name).collect(),
+            animation: core.animation_ready(),
+            variants: core.list_models().iter().any(|m| m.kind == "checkpoint" && crate::core::is_flux2_klein(&m.name)),
             styles: core.styles().into_iter().map(|s| s.name).collect(),
             assets: core.assets(),
             model3d: core.model3d_ready(),
@@ -45,7 +50,40 @@ struct Viewer {
     info: String,
 }
 
+/// Pola zakładki „Zestawy do gry”.
+struct SetsForm {
+    source: String,
+    motion: String,
+    frames: u32,
+    fps: f32,
+    looped: bool,
+    frame_size: u32,
+    preset: String,
+    variants: String,
+    kind: String,
+    ground: String,
+    over: String,
+    tile_size: u32,
+    path_width: f32,
+    roughness: f32,
+    status: String,
+    /// obrazy ostatniego wyniku
+    shown: Vec<String>,
+    rx: Option<mpsc::Receiver<Result<(String, Vec<String>), String>>>,
+}
+
+impl Default for SetsForm {
+    fn default() -> Self {
+        SetsForm {
+            source: String::new(), motion: "walking in place, side view".into(), frames: 8, fps: 10.0, looped: true, frame_size: 256,
+            preset: String::new(), variants: String::new(), kind: "path".into(), ground: "short green grass".into(), over: "dry dirt".into(),
+            tile_size: 128, path_width: 0.5, roughness: 0.5, status: String::new(), shown: vec![], rx: None,
+        }
+    }
+}
+
 pub struct GuiApp {
+    sets: SetsForm,
     viewer: Option<Viewer>,
     /// (ścieżka GLB, tytuł) do otwarcia w następnej klatce
     pending_view: Option<(String, String)>,
@@ -81,11 +119,13 @@ fn uri(p: &str) -> String {
 impl GuiApp {
     pub fn new(core: Arc<Core>) -> Self {
         GuiApp {
+            sets: SetsForm::default(),
             viewer: None,
             pending_view: std::env::var("TRUCHAN_VIEW").ok().map(|p| (p, "z linii poleceń".to_string())),
             cache: Cache::load(&core),
             core,
             tab: match std::env::var("TRUCHAN_TAB").as_deref() {
+                Ok("sets") => Tab::GameSets,
                 Ok("library") => Tab::Library,
                 Ok("diag") => Tab::Diagnostics,
                 Ok("settings") => Tab::Settings,
@@ -274,6 +314,136 @@ impl GuiApp {
         });
     }
 
+    fn run_set(&mut self, ctx: &egui::Context, work: impl FnOnce(&Core) -> Result<(String, Vec<String>), String> + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let (core, ctx) = (self.core.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = tx.send(work(&core));
+            ctx.request_repaint();
+        });
+        self.sets.rx = Some(rx);
+        self.sets.status = "Pracuję...".into();
+    }
+
+    fn sets_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::gamesets::{AnimationRequest, TilesetRequest, VariantsRequest};
+        if let Some(Ok(r)) = self.sets.rx.as_ref().map(|rx| rx.try_recv()) {
+            self.sets.rx = None;
+            match r {
+                Ok((msg, shown)) => (self.sets.status, self.sets.shown) = (msg, shown),
+                Err(e) => self.sets.status = format!("Błąd: {e}"),
+            }
+            self.cache = Cache::load(&self.core);
+        }
+        let with_warnings = |msg: String, w: &[String]| if w.is_empty() { msg } else { format!("{msg}\nUwagi: {}", w.join("; ")) };
+        let busy = self.sets.rx.is_some();
+        // źródłem jest pojedynczy obraz, nie gotowy zestaw
+        let sources: Vec<(String, String)> = self.cache.assets.iter().filter(|a| a.sprites.is_empty()).map(|a| (a.id.clone(), format!("{}{}", a.prompt.chars().take(50).collect::<String>(), if a.transparent { " (bez tła)" } else { "" }))).collect();
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if busy {
+                    ui.spinner();
+                }
+                ui.label(&self.sets.status);
+            });
+            ui.horizontal_wrapped(|ui| {
+                for p in &self.sets.shown {
+                    ui.add(egui::Image::new(uri(p)).max_height(260.0));
+                }
+            });
+            ui.separator();
+            ui.label("Obraz z biblioteki (do animacji i wariantów)");
+            let current = sources.iter().find(|s| s.0 == self.sets.source).map_or("wybierz obraz", |s| s.1.as_str()).to_string();
+            egui::ComboBox::from_id_salt("set_source").width(420.0).selected_text(current).show_ui(ui, |ui| {
+                for (id, name) in &sources {
+                    ui.selectable_value(&mut self.sets.source, id.clone(), name);
+                }
+            });
+            let picked = sources.iter().any(|s| s.0 == self.sets.source);
+
+            ui.separator();
+            ui.heading("Animacja klatkowa");
+            ui.horizontal(|ui| {
+                ui.label("ruch (po angielsku)");
+                ui.add(egui::TextEdit::singleline(&mut self.sets.motion).desired_width(320.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("klatki");
+                ui.add(egui::DragValue::new(&mut self.sets.frames).range(2..=32));
+                ui.label("kl./s");
+                ui.add(egui::DragValue::new(&mut self.sets.fps).range(1.0..=60.0));
+                ui.label("rozmiar klatki (px)");
+                ui.add(egui::DragValue::new(&mut self.sets.frame_size).range(16..=1024));
+                ui.checkbox(&mut self.sets.looped, "pętla");
+                if ui.add_enabled(!busy && picked && self.cache.animation && !self.sets.motion.trim().is_empty(), egui::Button::new("Zrób animację")).clicked() {
+                    let s = &self.sets;
+                    let req = AnimationRequest { asset_id: Some(s.source.clone()), motion: s.motion.clone(), frames: Some(s.frames), fps: Some(s.fps), looped: Some(s.looped), frame_size: Some(s.frame_size), ..Default::default() };
+                    self.run_set(ctx, move |c| {
+                        let r = c.generate_animation(req)?;
+                        Ok((with_warnings(format!("Zapisano: {}", r.preview), &r.warnings), vec![r.asset.sprites["gif"].clone(), r.preview]))
+                    });
+                }
+            });
+            if !self.cache.animation {
+                ui.colored_label(egui::Color32::YELLOW, "Brak modelu wideo: uruchom fetch-game-models.ps1");
+            }
+
+            ui.separator();
+            ui.heading("Warianty tego samego obiektu");
+            ui.horizontal(|ui| {
+                ui.label("gotowy zestaw");
+                let names = [("", "-"), ("upgrade_levels", "3 poziomy ulepszeń"), ("directions_4", "4 kierunki"), ("directions_8", "8 kierunków")];
+                egui::ComboBox::from_id_salt("set_preset").selected_text(names.iter().find(|n| n.0 == self.sets.preset).map_or("-", |n| n.1)).show_ui(ui, |ui| {
+                    for (k, n) in names {
+                        ui.selectable_value(&mut self.sets.preset, k.to_string(), n);
+                    }
+                });
+            });
+            ui.label("własne warianty po angielsku, każdy w osobnym wierszu");
+            ui.add(egui::TextEdit::multiline(&mut self.sets.variants).desired_rows(2).hint_text("made of ice"));
+            let list: Vec<String> = self.sets.variants.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            if ui.add_enabled(!busy && picked && self.cache.variants && !(list.is_empty() && self.sets.preset.is_empty()), egui::Button::new("Zrób warianty")).clicked() {
+                let req = VariantsRequest { asset_id: self.sets.source.clone(), variants: list, preset: (!self.sets.preset.is_empty()).then(|| self.sets.preset.clone()), ..Default::default() };
+                self.run_set(ctx, move |c| {
+                    let r = c.generate_variants(req)?;
+                    Ok((with_warnings(format!("Gotowe warianty: {}", r.items.len()), &r.errors), r.items.into_iter().map(|i| i.asset.image_path).collect()))
+                });
+            }
+            if !self.cache.variants {
+                ui.colored_label(egui::Color32::YELLOW, "Brak modelu FLUX.2 klein: uruchom fetch-game-models.ps1");
+            }
+
+            ui.separator();
+            ui.heading("Kafelki mapy");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut self.sets.kind, "path".into(), "droga");
+                ui.selectable_value(&mut self.sets.kind, "terrain".into(), "brzeg dwóch terenów");
+            });
+            ui.horizontal(|ui| {
+                ui.label("podłoże");
+                ui.add(egui::TextEdit::singleline(&mut self.sets.ground).desired_width(200.0));
+                ui.label("droga / drugi teren");
+                ui.add(egui::TextEdit::singleline(&mut self.sets.over).desired_width(200.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("kafelek (px)");
+                ui.add(egui::DragValue::new(&mut self.sets.tile_size).range(16..=512));
+                ui.add(egui::Slider::new(&mut self.sets.path_width, 0.2..=0.8).text("szerokość drogi"));
+                ui.add(egui::Slider::new(&mut self.sets.roughness, 0.0..=1.0).text("nierówność brzegu"));
+            });
+            let ok = !busy && !self.cache.checkpoints.is_empty() && !self.sets.ground.trim().is_empty() && !self.sets.over.trim().is_empty();
+            if ui.add_enabled(ok, egui::Button::new("Zrób kafelki")).clicked() {
+                let s = &self.sets;
+                let req = TilesetRequest { kind: Some(s.kind.clone()), ground_prompt: Some(s.ground.clone()), over_prompt: Some(s.over.clone()), tile_size: Some(s.tile_size), path_width: Some(s.path_width), roughness: Some(s.roughness), ..Default::default() };
+                self.run_set(ctx, move |c| {
+                    let r = c.generate_tileset(req)?;
+                    let sheet = r.asset.image_path.clone();
+                    Ok((with_warnings(format!("Zapisano: {sheet}"), &r.warnings), vec![r.preview, sheet]))
+                });
+            }
+        });
+    }
+
     fn library_tab(&mut self, ui: &mut egui::Ui) {
         let assets = self.cache.assets.clone();
         if assets.is_empty() {
@@ -291,8 +461,19 @@ impl GuiApp {
                             (false, true) => " | bez tła",
                             _ => "",
                         };
+                        let badge = match a.mode.as_str() {
+                            "animation" | "tileset" => "",
+                            _ => badge,
+                        };
                         ui.label(format!("{} {}x{}{badge}", a.mode, a.width, a.height));
                         ui.label(a.prompt.chars().take(26).collect::<String>());
+                        if let Some(p) = a.sprites.get("gif").or(a.sprites.get("preview")) {
+                            if ui.button("Podgląd").clicked() {
+                                self.sets.shown = std::iter::once(p.clone()).chain(a.sprites.get("sheet").cloned()).collect();
+                                self.sets.status = format!("{} | {}", a.prompt, a.sprites.get("sheet").map_or("", |s| s.as_str()));
+                                self.tab = Tab::GameSets;
+                            }
+                        }
                         if let Some(g) = a.mesh.get("glb") {
                             if ui.button("Podgląd 3D").clicked() {
                                 self.pending_view = Some((g.clone(), a.prompt.chars().take(30).collect()));
@@ -410,6 +591,7 @@ impl eframe::App for GuiApp {
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Generate, "Generuj");
+                ui.selectable_value(&mut self.tab, Tab::GameSets, "Zestawy do gry");
                 ui.selectable_value(&mut self.tab, Tab::Library, "Biblioteka");
                 ui.selectable_value(&mut self.tab, Tab::Diagnostics, "Diagnostyka / Testy");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Ustawienia");
@@ -417,6 +599,7 @@ impl eframe::App for GuiApp {
         });
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Generate => self.generate_tab(ui, ctx),
+            Tab::GameSets => self.sets_tab(ui, ctx),
             Tab::Library => self.library_tab(ui),
             Tab::Diagnostics => self.diagnostics_tab(ui),
             Tab::Settings => self.settings_tab(ui),

@@ -190,6 +190,9 @@ pub struct Asset {
     pub pbr: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub mesh: std::collections::BTreeMap<String, String>,
+    /// animacja klatkowa albo zestaw kafelków: sheet, json, gif/preview, frames/tiles (folder)
+    #[serde(default)]
+    pub sprites: std::collections::BTreeMap<String, String>,
     /// obraz ma przezroczyste tło (PNG RGBA); oryginał z tłem leży w `source_path`
     #[serde(default)]
     pub transparent: bool,
@@ -205,7 +208,7 @@ pub struct Asset {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct RefImage {
     pub path: String,
-    /// img2img | style | canny | depth | structure
+    /// img2img | style | canny | depth | structure | subject (ten sam obiekt; wymaga modelu FLUX.2 klein)
     #[serde(default = "default_ref_mode")]
     pub mode: String,
     #[serde(default = "default_ref_strength")]
@@ -336,6 +339,34 @@ fn builtin_styles() -> Vec<StylePreset> {
     ]
     .map(|(n, k, neg)| StylePreset { name: n.into(), keywords: k.into(), negative: neg.into(), loras: vec![], reference_image: None })
     .to_vec()
+}
+
+/// FLUX.2 klein: generuje i przerabia obrazy na podstawie wzorca (kilka obrazów referencyjnych).
+pub fn is_flux2_klein(name: &str) -> bool {
+    let n = name.to_lowercase();
+    n.contains("klein") && ["flux2", "flux-2", "flux.2", "flux_2"].iter().any(|k| n.contains(k))
+}
+
+fn is_flux2_file(name: &str) -> bool {
+    ["flux2", "flux-2", "flux.2", "flux_2"].iter().any(|k| name.to_lowercase().contains(k))
+}
+
+/// VAE dla FLUX.1: dokładnie `ae`, potem inny plik, ale nigdy VAE modeli Wan ani FLUX.2 (inna liczba kanałów).
+fn flux1_vae(all: &[ModelInfo]) -> Option<String> {
+    let vaes: Vec<&ModelInfo> = all.iter().filter(|x| x.kind == "vae" && !is_flux2_file(&x.name) && !x.name.to_lowercase().contains("wan")).collect();
+    let by = |f: &dyn Fn(&str) -> bool| vaes.iter().find(|x| f(&x.name.to_lowercase())).map(|x| x.path.clone());
+    by(&|n| n == "ae").or_else(|| by(&|n| n.contains("ae"))).or_else(|| by(&|_| true))
+}
+
+fn klein_args(m: &ModelInfo, all: &[ModelInfo]) -> Result<Vec<String>, String> {
+    // klein 4B czyta opis przez Qwen3 4B, klein 9B przez Qwen3 8B
+    let size = if m.name.to_lowercase().contains("9b") { "8b" } else { "4b" };
+    let vae = all.iter().find(|x| x.kind == "vae" && is_flux2_file(&x.name)).ok_or("FLUX.2 klein wymaga pliku flux2-vae w models\\vae (fetch-game-models.ps1)")?;
+    let llm = all
+        .iter()
+        .find(|x| x.kind == "text_encoder" && { let n = x.name.to_lowercase(); n.contains("qwen") && !n.contains("vl") && n.contains(size) })
+        .ok_or_else(|| format!("FLUX.2 klein wymaga enkodera Qwen3 {} w models\\text_encoders (fetch-game-models.ps1)", size.to_uppercase()))?;
+    Ok(["--diffusion-model", &m.path, "--vae", &vae.path, "--llm", &llm.path].map(String::from).to_vec())
 }
 
 /// Heurystyka: czy opis wygląda na polski. Modele (FLUX, SD) rozumieją praktycznie tylko angielski i przy polskim
@@ -485,6 +516,7 @@ impl Core {
         let mut v = Vec::new();
         for (dir, kind, exts) in [
             ("checkpoints", "checkpoint", &["safetensors", "gguf", "ckpt"][..]),
+            ("video", "video", &["safetensors", "gguf"][..]),
             ("loras", "lora", &["safetensors"][..]),
             ("vae", "vae", &["safetensors", "gguf"][..]),
             ("text_encoders", "text_encoder", &["safetensors", "gguf"][..]),
@@ -516,11 +548,12 @@ impl Core {
             "hardware": self.hw,
             "sd_exe": self.hw.sd_exe(&self.cfg.bin_dir).map(|p| p.to_string_lossy().into_owned()),
             "worker_exe_exists": self.cfg.worker_exe.is_file(),
+            "animation_ready": self.animation_ready(),
             "model3d_ready": self.model3d_ready(),
             "sd_server": { "enabled": self.cfg.use_sd_server, "available": self.sd_server_available(), "idle_unload_secs": self.cfg.sd_server_idle_secs },
             "queue_pending": self.pending.load(Ordering::SeqCst),
             "assets_in_manifest": self.read(|m| m.len()),
-            "models": { "checkpoints": count("checkpoint"), "loras": count("lora") },
+            "models": { "checkpoints": count("checkpoint"), "loras": count("lora"), "video": count("video"), "subject_reference": models.iter().filter(|m| m.kind == "checkpoint" && is_flux2_klein(&m.name)).count() },
             "models_dir": self.cfg.models_dir,
             "styles": self.styles().iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
         })
@@ -547,6 +580,14 @@ impl Core {
         v
     }
 
+    /// Usuwa sam wpis z manifestu, pliki zostają.
+    pub fn delete_asset_entry(&self, id: &str) -> Result<(), String> {
+        self.mutate(|m| {
+            m.retain(|a| a.id != id);
+            Ok(())
+        })
+    }
+
     /// Usuwa zasób z manifestu i jego folder (tylko wewnątrz data/assets).
     pub fn delete_asset(&self, id: &str) -> Result<(), String> {
         let a = self.mutate(|m| {
@@ -570,15 +611,19 @@ impl Core {
     }
 
     /// Argumenty modelu dla sd.cpp. .gguf = diffusion-model (Flux) z towarzyszami z vae/ i text_encoders/.
-    fn model_args(&self, m: &ModelInfo) -> Result<Vec<String>, String> {
+    pub(crate) fn model_args(&self, m: &ModelInfo) -> Result<Vec<String>, String> {
+        if is_flux2_klein(&m.name) {
+            return klein_args(m, &self.list_models());
+        }
         if !m.path.to_lowercase().ends_with(".gguf") {
             return Ok(vec!["-m".into(), m.path.clone()]);
         }
         let all = self.list_models();
         let find = |kind: &str, needle: &str| all.iter().find(|x| x.kind == kind && x.name.to_lowercase().contains(needle)).map(|x| x.path.clone());
-        let vae = find("vae", "ae").or_else(|| find("vae", "")).ok_or("model .gguf wymaga VAE w models\\vae")?;
+        let vae = flux1_vae(&all).ok_or("model .gguf wymaga VAE w models\\vae")?;
         let clip = find("text_encoder", "clip_l").ok_or("model .gguf wymaga clip_l w models\\text_encoders")?;
-        let t5 = find("text_encoder", "t5").ok_or("model .gguf wymaga t5xxl w models\\text_encoders")?;
+        // "umt5" (enkoder modeli wideo Wan) też zawiera "t5", a do FLUX.1 nie pasuje
+        let t5 = all.iter().find(|x| x.kind == "text_encoder" && { let n = x.name.to_lowercase(); n.contains("t5") && !n.contains("umt5") }).map(|x| x.path.clone()).ok_or("model .gguf wymaga t5xxl w models\\text_encoders")?;
         Ok(["--diffusion-model", &m.path, "--vae", &vae, "--clip_l", &clip, "--t5xxl", &t5].map(String::from).to_vec())
     }
 
@@ -609,7 +654,7 @@ impl Core {
         self.read(|m| m.iter().find(|a| a.id == id).cloned())
     }
 
-    fn update_asset(&self, id: &str, f: impl FnOnce(&mut Asset)) -> Result<Asset, String> {
+    pub(crate) fn update_asset(&self, id: &str, f: impl FnOnce(&mut Asset)) -> Result<Asset, String> {
         self.mutate(|m| {
             let a = m.iter_mut().find(|a| a.id == id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?;
             f(a);
@@ -716,6 +761,7 @@ impl Core {
             thumb_path: thumb.to_string_lossy().into_owned(),
             pbr: Default::default(),
             mesh: Default::default(),
+            sprites: Default::default(),
             source_path: None,
             parent_id: Some(src.id.clone()),
             ..src
@@ -864,6 +910,12 @@ impl Core {
         }
         let mut warnings = Vec::new();
         let mut references = req.references.clone();
+        // "subject" (ten sam obiekt) to osobny mechanizm modeli edycyjnych, nie obraz startowy
+        let (subject, others): (Vec<_>, Vec<_>) = references.into_iter().partition(|r| r.mode == "subject");
+        references = others;
+        if let Some(r) = subject.iter().find(|r| !Path::new(&r.path).is_file()) {
+            return Err(format!("obraz referencyjny nie istnieje: {}", r.path));
+        }
 
         let models = self.list_models();
         let checkpoints: Vec<&ModelInfo> = models.iter().filter(|m| m.kind == "checkpoint").collect();
@@ -871,8 +923,14 @@ impl Core {
             Some(n) => checkpoints.iter().find(|m| m.name.eq_ignore_ascii_case(n)).copied().ok_or_else(|| {
                 format!("nie ma modelu '{n}'; dostępne: {:?}", checkpoints.iter().map(|m| &m.name).collect::<Vec<_>>())
             })?,
+            None if !subject.is_empty() => checkpoints.iter().find(|m| is_flux2_klein(&m.name)).copied().ok_or_else(|| {
+                format!("zachowanie tego samego obiektu wymaga modelu FLUX.2 klein w {} (uruchom fetch-game-models.ps1)", self.cfg.models_dir.join("checkpoints").display())
+            })?,
+            // klein służy do wariantów: jego dodanie nie zmienia modelu domyślnego
             None => checkpoints
-                .first()
+                .iter()
+                .find(|m| !is_flux2_klein(&m.name))
+                .or(checkpoints.first())
                 .copied()
                 .ok_or_else(|| {
                     format!(
@@ -899,8 +957,12 @@ impl Core {
             "final" => "final",
             o => return Err(format!("nieznany mode '{o}' (auto|draft|final)")),
         };
+        if !subject.is_empty() && !is_flux2_klein(&model.name) {
+            return Err(format!("model '{}' nie obsługuje referencji 'subject'; użyj FLUX.2 klein", model.name));
+        }
         let lname = model.name.to_lowercase();
-        let distilled = ["schnell", "turbo", "lightning", "lcm", "hyper"].iter().any(|k| lname.contains(k));
+        let klein = is_flux2_klein(&model.name) && !lname.contains("base");
+        let distilled = ["schnell", "turbo", "lightning", "lcm", "hyper"].iter().any(|k| lname.contains(k)) || klein;
         let sd15 = ["sd15", "sd-1", "v1-5", "sd1.5", "sd_1"].iter().any(|k| lname.contains(k));
         let side = match (mode, sd15) {
             ("draft", _) => 512,
@@ -945,7 +1007,7 @@ impl Core {
                 (true, false) => st.negative.clone(),
                 (false, false) => format!("{negative}, {}", st.negative),
             };
-            if references.is_empty() {
+            if references.is_empty() && subject.is_empty() {
                 if let Some(r) = &st.reference_image {
                     references.push(RefImage { path: r.clone(), mode: "style".into(), strength: 0.3 });
                 }
@@ -1018,6 +1080,19 @@ impl Core {
         );
         let dir = self.cfg.data_dir.join("assets").join(&id);
         let image_path = dir.join("image.png");
+        // model nie zna przezroczystości: wzorzec bez tła dostaje białe tło
+        let mut ref_images = Vec::new();
+        for (i, r) in subject.iter().enumerate() {
+            let img = image::open(&r.path).map_err(|e| format!("{}: {e}", r.path))?;
+            if img.color().has_alpha() {
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                let p = dir.join(format!("reference_{i}.png"));
+                crate::sprites::flatten(&img.to_rgba8(), [255; 3]).save(&p).map_err(|e| e.to_string())?;
+                ref_images.push(p.to_string_lossy().into_owned());
+            } else {
+                ref_images.push(r.path.clone());
+            }
+        }
         let lora_dir = self.cfg.models_dir.join("loras");
 
         let job = Job::Gen(GenJob {
@@ -1033,6 +1108,7 @@ impl Core {
             seed,
             init_image,
             strength,
+            ref_images,
             lora_dir: lora_dir.is_dir().then(|| lora_dir.to_string_lossy().into_owned()),
             out_path: image_path.to_string_lossy().into_owned(),
             timeout_secs: 900,
@@ -1092,11 +1168,12 @@ impl Core {
             thumb_path: thumb_path.to_string_lossy().into_owned(),
             pbr: Default::default(),
             mesh: Default::default(),
+            sprites: Default::default(),
             transparent: has_alpha,
             source_path,
             tags: req.tags,
             parent_id: req.parent_id,
-            refs: references,
+            refs: subject.into_iter().chain(references).collect(),
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         let next_step = (requested == "auto").then(|| {
@@ -1123,7 +1200,7 @@ mod tests {
         Asset {
             id: id.into(), created: 1, prompt: "p".into(), negative: String::new(), style: None, mode: "draft".into(), model: "m".into(),
             seed: 1, width: 8, height: 8, steps: 1, cfg: 1.0, image_path: String::new(), thumb_path: String::new(),
-            pbr: Default::default(), mesh: Default::default(), transparent: false, source_path: None, tags: vec![], parent_id: None, refs: vec![],
+            pbr: Default::default(), mesh: Default::default(), sprites: Default::default(), transparent: false, source_path: None, tags: vec![], parent_id: None, refs: vec![],
         }
     }
 
@@ -1142,6 +1219,21 @@ mod tests {
         assert_eq!(a.assets().len(), 80);
         assert_eq!(b.assets().len(), 80, "drugi proces widzi zapisy pierwszego");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mi(kind: &str, name: &str) -> ModelInfo {
+        ModelInfo { name: name.into(), path: format!("{name}.x"), kind: kind.into(), size_mb: 1 }
+    }
+
+    #[test]
+    fn companion_files_of_different_models_are_not_mixed_up() {
+        let all = [mi("vae", "ae"), mi("vae", "flux2-vae"), mi("vae", "wan2.2_vae"), mi("text_encoder", "qwen_3_4b"), mi("text_encoder", "umt5-xxl")];
+        assert_eq!(flux1_vae(&all).as_deref(), Some("ae.x"));
+        assert_eq!(flux1_vae(&all[1..]), None, "VAE innych modeli nie pasuje do FLUX.1");
+        let a = klein_args(&mi("checkpoint", "flux-2-klein-4b-Q8_0"), &all).unwrap();
+        assert_eq!(a, ["--diffusion-model", "flux-2-klein-4b-Q8_0.x", "--vae", "flux2-vae.x", "--llm", "qwen_3_4b.x"]);
+        assert!(klein_args(&mi("checkpoint", "flux-2-klein-9b"), &all).is_err(), "9B potrzebuje Qwen3 8B");
+        assert!(is_flux2_klein("FLUX.2-klein-4B") && !is_flux2_klein("flux1-schnell-Q4") && !is_flux2_klein("flux-3-image-klein"));
     }
 
     #[test]

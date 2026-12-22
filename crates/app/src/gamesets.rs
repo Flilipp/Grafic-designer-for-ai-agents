@@ -1,0 +1,507 @@
+//! Zestawy grafik do gier: animacja klatkowa, warianty tego samego obiektu, kafelki map.
+use crate::core::{Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
+use crate::{sprites, tiles};
+use common::*;
+use image::RgbaImage;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct AnimationRequest {
+    /// obraz startowy z biblioteki albo opis postaci (wtedy najpierw powstaje obraz)
+    pub asset_id: Option<String>,
+    pub prompt: Option<String>,
+    /// ruch, np. "walking in place, side view"
+    pub motion: String,
+    /// klatki w gotowej animacji (2..64, domyślnie 8)
+    pub frames: Option<u32>,
+    /// szybkość odtwarzania (1..60, domyślnie 10)
+    pub fps: Option<f32>,
+    /// ostatnia poza wraca do pierwszej (domyślnie true)
+    #[serde(rename = "loop")]
+    pub looped: Option<bool>,
+    /// dłuższy bok klatki w px (16..1024, domyślnie 256)
+    pub frame_size: Option<u32>,
+    /// długość wideo w klatkach modelu (24 kl./s), 4n+1, domyślnie 33
+    pub video_frames: Option<u32>,
+    pub steps: Option<u32>,
+    pub cfg: Option<f32>,
+    pub seed: Option<i64>,
+    pub model: Option<String>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct SetReply {
+    pub asset: Asset,
+    pub secs: f32,
+    pub warnings: Vec<String>,
+    pub details: Value,
+    /// obraz do wglądu (arkusz klatek albo przykładowa mapa)
+    pub preview: String,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct VariantsRequest {
+    pub asset_id: String,
+    /// opis każdego wariantu, np. "made of ice, blue crystals"
+    pub variants: Vec<String>,
+    /// gotowa lista: upgrade_levels | directions_4 | directions_8
+    pub preset: Option<String>,
+    pub seed: Option<i64>,
+    pub model: Option<String>,
+    pub transparent: Option<bool>,
+    pub tags: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug)]
+pub struct VariantsReply {
+    pub items: Vec<GenReply>,
+    /// warianty, które się nie udały: "opis: błąd"
+    pub errors: Vec<String>,
+}
+
+#[derive(Deserialize, Default, Clone, Debug)]
+#[serde(default)]
+pub struct TilesetRequest {
+    /// path (droga) | terrain (brzeg dwóch terenów)
+    pub kind: Option<String>,
+    /// podłoże: zasób albo opis tekstury
+    pub ground_asset_id: Option<String>,
+    pub ground_prompt: Option<String>,
+    /// droga / drugi teren
+    pub over_asset_id: Option<String>,
+    pub over_prompt: Option<String>,
+    pub tile_size: Option<u32>,
+    pub path_width: Option<f32>,
+    pub roughness: Option<f32>,
+    pub edge: Option<f32>,
+    pub seed: Option<i64>,
+    pub model: Option<String>,
+    pub tags: Vec<String>,
+}
+
+/// Negatywny opis zalecany dla modeli Wan (po chińsku, bo tak były uczone).
+const WAN_NEGATIVE: &str = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走";
+
+const VIDEO_SIDE: u32 = 640;
+
+/// Model Wan 2.2 TI2V 5B (także FastWan): argumenty plików i próbkowania, domyślne kroki i cfg.
+fn wan_args(m: &ModelInfo, all: &[ModelInfo]) -> Result<(Vec<String>, Vec<String>, u32, f32), String> {
+    let n = m.name.to_lowercase();
+    if !n.contains("ti2v") {
+        return Err(format!("model wideo '{}' nie jest obsługiwany; potrzebny Wan 2.2 TI2V 5B (nazwa pliku zawiera 'ti2v')", m.name));
+    }
+    let find = |kind: &str, f: &dyn Fn(&str) -> bool| all.iter().find(|x| x.kind == kind && f(&x.name.to_lowercase())).map(|x| x.path.clone());
+    let vae = find("vae", &|n| n.contains("wan") && n.contains("2.2")).ok_or("animacja wymaga pliku wan2.2_vae w models\\vae (fetch-game-models.ps1)")?;
+    let t5 = find("text_encoder", &|n| n.contains("umt5")).ok_or("animacja wymaga enkodera umt5-xxl w models\\text_encoders (fetch-game-models.ps1)")?;
+    let files = ["--diffusion-model", &m.path, "--vae", &vae, "--t5xxl", &t5].map(String::from).to_vec();
+    let s = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    Ok(if n.contains("fastwan") {
+        (files, s(&["--sampling-method", "lcm", "--sigmas", "1,0.757,0.522,0"]), 3, 1.0)
+    } else {
+        (files, s(&["--sampling-method", "euler", "--flow-shift", "3.0"]), 20, 6.0)
+    })
+}
+
+fn preset_variants(name: &str) -> Result<Vec<String>, String> {
+    let view = |v: &str| format!("{v}, same pose and scale");
+    Ok(match name {
+        "upgrade_levels" => vec![
+            "upgrade level 1: basic small version, simple materials, few details".into(),
+            "upgrade level 2: reinforced version, slightly bigger, better materials, added details".into(),
+            "upgrade level 3: ultimate version, biggest, ornate, powerful glowing details".into(),
+        ],
+        "directions_4" => ["front view facing the viewer", "right side view facing right", "back view facing away", "left side view facing left"].map(view).to_vec(),
+        "directions_8" => [
+            "front view facing the viewer", "three-quarter front view facing right", "right side view facing right", "three-quarter back view facing right",
+            "back view facing away", "three-quarter back view facing left", "left side view facing left", "three-quarter front view facing left",
+        ]
+        .map(view)
+        .to_vec(),
+        o => return Err(format!("nieznany preset '{o}' (upgrade_levels|directions_4|directions_8)")),
+    })
+}
+
+fn now() -> Duration {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap()
+}
+
+fn text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// Folder zasobu znika, jeśli zadanie przerwie błąd, zanim zasób trafi do manifestu.
+struct NewDir(PathBuf, bool);
+
+impl Drop for NewDir {
+    fn drop(&mut self) {
+        if !self.1 {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+impl Core {
+    fn new_set_dir(&self, prefix: &str) -> Result<(String, NewDir), String> {
+        let id = format!("{prefix}{:x}", now().as_micros());
+        let dir = self.cfg.data_dir.join("assets").join(&id);
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        Ok((id, NewDir(dir, false)))
+    }
+
+    fn video_model(&self, name: Option<&str>) -> Result<ModelInfo, String> {
+        let all = self.list_models();
+        let mut v = all.into_iter().filter(|m| m.kind == "video");
+        match name {
+            Some(n) => v.find(|m| m.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("nie ma modelu wideo '{n}' w {}", self.cfg.models_dir.join("video").display())),
+            None => v.next().ok_or_else(|| format!("brak modelu wideo w {} (uruchom fetch-game-models.ps1)", self.cfg.models_dir.join("video").display())),
+        }
+    }
+
+    pub fn animation_ready(&self) -> bool {
+        self.video_model(None).and_then(|m| wan_args(&m, &self.list_models())).is_ok() && self.hw.sd_exe(&self.cfg.bin_dir).is_some()
+    }
+
+    /// Obiekt z przezroczystym tłem; zasób z tłem jest wycinany tą samą metodą co `transparent`.
+    fn object_of(&self, a: &Asset, workdir: &Path) -> Result<RgbaImage, String> {
+        let img = image::open(&a.image_path).map_err(|e| format!("{}: {e}", a.image_path))?;
+        let cut = if a.transparent { img.to_rgba8() } else { self.cutout_rgba(&img.to_rgb8(), workdir, 40.0).0 };
+        let fg = cut.pixels().filter(|p| p.0[3] > 8).count() as f32 / (cut.width() * cut.height()) as f32;
+        if !(0.005..=0.97).contains(&fg) {
+            return Err("nie udało się oddzielić obiektu od tła; wybierz obraz bez tła (transparent)".into());
+        }
+        Ok(cut)
+    }
+
+    /// Obraz postaci + opis ruchu -> klatki PNG bez tła, arkusz, JSON i GIF.
+    pub fn generate_animation(&self, req: AnimationRequest) -> Result<SetReply, String> {
+        if req.motion.trim().is_empty() {
+            return Err("podaj ruch (motion), np. 'walking in place, side view'".into());
+        }
+        let want = req.frames.unwrap_or(8);
+        let fps = req.fps.unwrap_or(10.0);
+        let side = req.frame_size.unwrap_or(256);
+        let video_frames = req.video_frames.unwrap_or(33);
+        let looped = req.looped.unwrap_or(true);
+        if !(2..=64).contains(&want) || !(1.0..=60.0).contains(&fps) || !(16..=1024).contains(&side) {
+            return Err("frames: 2..64, fps: 1..60, frame_size: 16..1024".into());
+        }
+        if video_frames % 4 != 1 || !(5..=121).contains(&video_frames) || video_frames <= want {
+            return Err("video_frames: liczba postaci 4n+1 z zakresu 5..121, większa niż frames".into());
+        }
+        // sprawdzenie modelu przed generowaniem obrazu startowego, żeby nie tracić czasu
+        let model = self.video_model(req.model.as_deref())?;
+        let (model_args, sample_args, steps, cfg) = wan_args(&model, &self.list_models())?;
+        let sd_exe = self.hw.sd_exe(&self.cfg.bin_dir).ok_or("brak sd.exe (uruchom fetch-binaries.ps1)")?;
+        let (steps, cfg) = (req.steps.unwrap_or(steps).clamp(1, 100), req.cfg.unwrap_or(cfg).clamp(1.0, 30.0));
+
+        let mut warnings = Vec::new();
+        let src = match (&req.asset_id, &req.prompt) {
+            (Some(id), _) => self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?,
+            (None, Some(p)) if !p.trim().is_empty() => {
+                let r = self.generate(GenRequest {
+                    prompt: format!("{p}, full body, single character, centered"),
+                    width: Some(768), height: Some(768), transparent: Some(true), seed: req.seed, tags: req.tags.clone(), ..Default::default()
+                })?;
+                warnings.extend(r.warnings);
+                r.asset
+            }
+            _ => return Err("podaj asset_id albo prompt".into()),
+        };
+
+        let (id, mut guard) = self.new_set_dir("anim")?;
+        let dir = guard.0.clone();
+        let obj = self.object_of(&src, &dir)?;
+        let (key_name, key, key_dist) = sprites::pick_key(&obj);
+        let start = sprites::start_frame(&obj, VIDEO_SIDE, VIDEO_SIDE, key, 0.72).ok_or("obraz startowy jest pusty")?;
+        let start_path = dir.join("start.png");
+        start.save(&start_path).map_err(|e| e.to_string())?;
+
+        let seed = req.seed.filter(|s| *s >= 0).unwrap_or_else(|| now().subsec_nanos() as i64);
+        let mut profile_args = self.hw.profile_args();
+        // dekodowanie wideo potrzebuje dużo więcej VRAM niż jeden obraz: zawsze kafelkami, wagi czekają w RAM
+        for f in ["--vae-tiling", "--offload-to-cpu"] {
+            if !profile_args.iter().any(|a| a == f) {
+                profile_args.push(f.into());
+            }
+        }
+        let raw = dir.join("video");
+        let job = Job::Animate(AnimateJob {
+            sd_exe: text(&sd_exe),
+            model_args,
+            profile_args,
+            sample_args,
+            prompt: format!(
+                "{}. {}. The whole subject stays in the center of the frame and fully visible. Static locked camera, no zoom. Plain flat solid {key_name} background that never changes, no shadow, no floor.",
+                src.prompt.trim_end_matches('.'), req.motion.trim().trim_end_matches('.')
+            ),
+            negative: WAN_NEGATIVE.into(),
+            width: VIDEO_SIDE,
+            height: VIDEO_SIDE,
+            steps,
+            cfg,
+            seed,
+            init_image: text(&start_path),
+            end_image: looped.then(|| text(&start_path)),
+            video_frames,
+            out_dir: text(&raw),
+            timeout_secs: 3600,
+        });
+        let secs = match self.call_worker(job, Duration::from_secs(3660)) {
+            Outcome::Done { secs, .. } => secs,
+            Outcome::Error { kind, message } if kind == "no_output" => {
+                return Err(format!("[{kind}] sd-cli nie zapisał klatek PNG; zaktualizuj binarki (fetch-binaries.ps1). {message}"))
+            }
+            Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
+            _ => return Err("nieoczekiwana odpowiedź workera".into()),
+        };
+        let total = (0..).take_while(|i| raw.join(format!("frame_{i:03}.png")).is_file()).count();
+        if total < 2 {
+            return Err(format!("model wideo zwrócił {total} klatek"));
+        }
+        let picked = sprites::pick_frames(total, want as usize, looped);
+        if picked.len() < want as usize {
+            warnings.push(format!("wideo ma tylko {total} klatek, więc animacja ma {} zamiast {want}", picked.len()));
+        }
+        let video: Vec<image::RgbImage> = picked
+            .iter()
+            .map(|i| image::open(raw.join(format!("frame_{i:03}.png"))).map(|x| x.to_rgb8()).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let keyed: Vec<(RgbaImage, f32)> = video.iter().map(|f| sprites::key_out(f, key, key_dist)).collect();
+        let worst = keyed.iter().map(|k| k.1).fold(1.0, f32::min);
+        // tło nie zostało jednolite: segmentacja dla WSZYSTKICH klatek, bo mieszanie metod dałoby migotanie
+        let (cut, method): (Vec<RgbaImage>, String) = if worst < 0.85 {
+            warnings.push(format!("model wideo zmienił jednolite tło (zgodność brzegu {:.0}%): sprawdź krawędzie klatek albo użyj innego seeda", worst * 100.0));
+            let r: Vec<_> = video.iter().map(|f| self.cutout_rgba(f, &dir, 60.0)).collect();
+            let m = r[0].1.clone();
+            (r.into_iter().map(|x| x.0).collect(), m)
+        } else {
+            (keyed.into_iter().map(|k| k.0).collect(), format!("kolor tła ({key_name})"))
+        };
+        let frames = sprites::crop_together(&cut, Some(side)).ok_or("po wycięciu tła klatki są puste; spróbuj innego seeda")?;
+        let motion = sprites::motion(&frames);
+        if motion < 1.5 {
+            warnings.push("postać prawie się nie rusza; opisz ruch dokładniej, zmień seed albo ustaw loop=false".into());
+        }
+
+        let frames_dir = dir.join("frames");
+        std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
+        for (i, f) in frames.iter().enumerate() {
+            f.save(frames_dir.join(format!("frame_{i:03}.png"))).map_err(|e| e.to_string())?;
+        }
+        let (w, h) = frames[0].dimensions();
+        let cols = sprites::columns(frames.len());
+        let (sheet_path, json_path, gif_path) = (dir.join("sheet.png"), dir.join("sheet.json"), dir.join("preview.gif"));
+        let sheet = sprites::sheet(&frames, cols);
+        sheet.save(&sheet_path).map_err(|e| e.to_string())?;
+        let info = sprites::sheet_json(frames.len(), w, h, cols, fps, looped);
+        std::fs::write(&json_path, serde_json::to_string_pretty(&info).unwrap()).map_err(|e| e.to_string())?;
+        sprites::write_gif(&gif_path, &frames, fps)?;
+        let thumb = dir.join("thumb.png");
+        image::DynamicImage::ImageRgba8(frames[0].clone()).thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
+        let _ = std::fs::remove_dir_all(&raw);
+
+        let asset = Asset {
+            id,
+            created: now().as_secs(),
+            prompt: format!("{} | {}", src.prompt, req.motion),
+            negative: String::new(),
+            style: src.style.clone(),
+            mode: "animation".into(),
+            model: model.name,
+            seed,
+            width: w,
+            height: h,
+            steps,
+            cfg,
+            image_path: text(&frames_dir.join("frame_000.png")),
+            thumb_path: text(&thumb),
+            pbr: Default::default(),
+            mesh: Default::default(),
+            sprites: [("sheet", &sheet_path), ("json", &json_path), ("gif", &gif_path), ("frames", &frames_dir)].map(|(k, p)| (k.to_string(), text(p))).into(),
+            transparent: true,
+            source_path: None,
+            tags: req.tags,
+            parent_id: Some(src.id),
+            refs: vec![],
+        };
+        self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
+        guard.1 = true;
+        Ok(SetReply {
+            asset, secs, warnings,
+            details: serde_json::json!({"frames": frames.len(), "frame_width": w, "frame_height": h, "columns": cols, "fps": fps, "loop": looped, "cutout": method, "motion": motion}),
+            preview: text(&sheet_path),
+        })
+    }
+
+    /// Ten sam obiekt w kilku wersjach: skiny, poziomy ulepszeń, widoki z różnych stron.
+    pub fn generate_variants(&self, req: VariantsRequest) -> Result<VariantsReply, String> {
+        let src = self.get_asset(&req.asset_id).ok_or_else(|| format!("nie ma zasobu '{}'", req.asset_id))?;
+        let mut list = req.preset.as_deref().map(preset_variants).transpose()?.unwrap_or_default();
+        list.extend(req.variants.iter().filter(|v| !v.trim().is_empty()).cloned());
+        if list.is_empty() || list.len() > 16 {
+            return Err("podaj od 1 do 16 wariantów (variants) albo preset".into());
+        }
+        let transparent = req.transparent.unwrap_or(src.transparent);
+        // jeden seed dla całej serii: mniej przypadkowych różnic między wariantami
+        let seed = req.seed.filter(|s| *s >= 0).unwrap_or(src.seed.max(0));
+        let side = |v: u32| (v.clamp(512, 1024) / 16) * 16;
+        let k = 768.0 / src.width.max(src.height).max(1) as f32;
+        let (w, h) = (side((src.width as f32 * k) as u32), side((src.height as f32 * k) as u32));
+        let mut out = VariantsReply { items: vec![], errors: vec![] };
+        for v in list {
+            let r = self.generate(GenRequest {
+                prompt: format!(
+                    "The same object as in the reference image: {}. New version: {v}. Keep the same design, proportions, camera angle unless stated otherwise, colors and art style.{}",
+                    src.prompt.trim_end_matches('.'),
+                    if transparent { " Single object, isolated on a plain white background, no shadow, no floor." } else { "" }
+                ),
+                width: Some(w),
+                height: Some(h),
+                seed: Some(seed),
+                model: req.model.clone(),
+                transparent: Some(transparent),
+                references: vec![RefImage { path: src.image_path.clone(), mode: "subject".into(), strength: 1.0 }],
+                tags: req.tags.iter().cloned().chain(["variant".to_string()]).collect(),
+                parent_id: Some(src.id.clone()),
+                ..Default::default()
+            });
+            match r {
+                Ok(mut r) => {
+                    r.asset = self.update_asset(&r.asset.id, |a| a.prompt = format!("{} | {v}", src.prompt))?;
+                    r.next_step = None;
+                    out.items.push(r);
+                }
+                // brak modelu dotyczy każdego wariantu, więc nie próbujemy dalej
+                Err(e) if out.items.is_empty() => return Err(e),
+                Err(e) => out.errors.push(format!("{v}: {e}")),
+            }
+        }
+        Ok(out)
+    }
+
+    fn texture_for(&self, what: &str, id: &Option<String>, prompt: &Option<String>, req: &TilesetRequest, warnings: &mut Vec<String>) -> Result<(image::RgbImage, String), String> {
+        let a = match (id, prompt) {
+            (Some(id), _) => self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?,
+            (None, Some(p)) if !p.trim().is_empty() => {
+                let r = self.generate(GenRequest {
+                    prompt: p.clone(), style: Some("texture".into()), width: Some(512), height: Some(512), seed: req.seed, model: req.model.clone(), tags: req.tags.clone(), ..Default::default()
+                })?;
+                warnings.extend(r.warnings);
+                r.asset
+            }
+            _ => return Err(format!("podaj {what}_asset_id albo {what}_prompt")),
+        };
+        if a.transparent {
+            return Err(format!("zasób '{}' jest obiektem bez tła, a {what} musi być teksturą", a.id));
+        }
+        let mut img = image::open(&a.image_path).map_err(|e| e.to_string())?.to_rgb8();
+        // tekstura spoza stylu `texture` zwykle nie łączy się sama ze sobą
+        if !a.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture")) {
+            img = crate::postprocess::seamless(&img);
+            warnings.push(format!("{what}: obraz nie był teksturą bezszwową, więc krawędzie zostały zmieszane"));
+        }
+        Ok((img, a.prompt))
+    }
+
+    /// Dwie tekstury -> 16 pasujących kafelków, arkusz, JSON i przykładowa mapa.
+    pub fn generate_tileset(&self, req: TilesetRequest) -> Result<SetReply, String> {
+        let kind = match req.kind.as_deref().unwrap_or("path") {
+            "path" => tiles::Kind::Path,
+            "terrain" => tiles::Kind::Terrain,
+            o => return Err(format!("nieznany kind '{o}' (path|terrain)")),
+        };
+        let size = req.tile_size.unwrap_or(128);
+        if !(16..=512).contains(&size) {
+            return Err("tile_size: 16..512".into());
+        }
+        let t0 = std::time::Instant::now();
+        let mut warnings = Vec::new();
+        let (ground, gp) = self.texture_for("ground", &req.ground_asset_id, &req.ground_prompt, &req, &mut warnings)?;
+        let (over, op) = self.texture_for("over", &req.over_asset_id, &req.over_prompt, &req, &mut warnings)?;
+        let seed = req.seed.filter(|s| *s >= 0).unwrap_or(1);
+        let look = tiles::Look {
+            width: req.path_width.unwrap_or(0.5).clamp(0.2, 0.8),
+            roughness: req.roughness.unwrap_or(0.5).clamp(0.0, 1.0),
+            edge: req.edge.unwrap_or(0.3).clamp(0.0, 1.0),
+            seed: seed as u32,
+        };
+        let set = tiles::tileset(kind, &ground, &over, size, &look);
+        let seam = tiles::worst_seam(kind, &set);
+
+        let (id, mut guard) = self.new_set_dir("tiles")?;
+        let dir = guard.0.clone();
+        let tiles_dir = dir.join("tiles");
+        std::fs::create_dir_all(&tiles_dir).map_err(|e| e.to_string())?;
+        for (i, t) in set.iter().enumerate() {
+            t.save(tiles_dir.join(format!("tile_{i:02}.png"))).map_err(|e| e.to_string())?;
+        }
+        let (sheet_path, json_path, map_path, thumb) = (dir.join("sheet.png"), dir.join("sheet.json"), dir.join("sample_map.png"), dir.join("thumb.png"));
+        tiles::sheet(&set).save(&sheet_path).map_err(|e| e.to_string())?;
+        let info = tiles::describe(kind, size);
+        std::fs::write(&json_path, serde_json::to_string_pretty(&info).unwrap()).map_err(|e| e.to_string())?;
+        let map = image::DynamicImage::ImageRgb8(tiles::render_map(&tiles::sample_map(kind), &set));
+        map.save(&map_path).map_err(|e| e.to_string())?;
+        map.thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
+        let asset = Asset {
+            id,
+            created: now().as_secs(),
+            prompt: format!("{gp} | {op}"),
+            negative: String::new(),
+            style: None,
+            mode: "tileset".into(),
+            model: String::new(),
+            seed,
+            width: size * 4,
+            height: size * 4,
+            steps: 0,
+            cfg: 0.0,
+            image_path: text(&sheet_path),
+            thumb_path: text(&thumb),
+            pbr: Default::default(),
+            mesh: Default::default(),
+            sprites: [("sheet", &sheet_path), ("json", &json_path), ("preview", &map_path), ("tiles", &tiles_dir)].map(|(k, p)| (k.to_string(), text(p))).into(),
+            transparent: false,
+            source_path: None,
+            tags: req.tags,
+            parent_id: None,
+            refs: vec![],
+        };
+        self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
+        guard.1 = true;
+        Ok(SetReply { asset, secs: t0.elapsed().as_secs_f32(), warnings, details: serde_json::json!({"tiles": 16, "tile_size": size, "index_bits": info["index_bits"], "worst_seam": seam}), preview: text(&map_path) })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mi(kind: &str, name: &str) -> ModelInfo {
+        ModelInfo { name: name.into(), path: format!("{name}.gguf"), kind: kind.into(), size_mb: 1 }
+    }
+
+    #[test]
+    fn wan_needs_its_own_vae_and_encoder() {
+        let all = [mi("vae", "ae"), mi("vae", "wan2.2_vae"), mi("text_encoder", "t5xxl_fp16"), mi("text_encoder", "umt5-xxl-encoder-Q8_0")];
+        let (files, sample, steps, cfg) = wan_args(&mi("video", "Wan2.2-TI2V-5B-Q8_0"), &all).unwrap();
+        assert_eq!(files[3], "wan2.2_vae.gguf");
+        assert_eq!(files[5], "umt5-xxl-encoder-Q8_0.gguf");
+        assert!(sample.contains(&"--flow-shift".to_string()) && steps == 20 && cfg == 6.0);
+        assert_eq!(wan_args(&mi("video", "FastWan2.2-TI2V-5B"), &all).unwrap().2, 3);
+        assert!(wan_args(&mi("video", "Wan2.2-TI2V-5B"), &all[..1]).is_err());
+        assert!(wan_args(&mi("video", "ltx-2.3"), &all).is_err());
+    }
+
+    #[test]
+    fn presets_exist() {
+        assert_eq!(preset_variants("directions_8").unwrap().len(), 8);
+        assert_eq!(preset_variants("upgrade_levels").unwrap().len(), 3);
+        assert!(preset_variants("x").is_err());
+    }
+}

@@ -21,6 +21,7 @@ Modele, binarki `sd`, dane i środowisko 3D leżą w **katalogu domowym** aplika
 Wrzuć pliki do `dist\models\`:
 - `checkpoints\` – `.safetensors` (SD 1.5, SDXL, SDXL-Turbo...) lub `.gguf` (Flux).
 - `.gguf` (Flux) wymaga też `vae\ae.safetensors` oraz `text_encoders\clip_l*` i `t5xxl*`.
+- `video\` – model wideo do animacji (Wan 2.2 TI2V 5B).
 - `loras\` – LoRA, wołane w prompcie składnią `<lora:nazwa:0.8>`.
 Modele destylowane (nazwa zawiera `schnell`, `turbo`, `lightning`, `lcm`, `hyper`) dostają 4 kroki i cfg 1.0.
 Sprawdź licencję modelu przed użyciem komercyjnym.
@@ -46,6 +47,27 @@ Generowanie idzie przez działający `sd-server` zamiast uruchamiania `sd-cli` p
 - Jeśli wycięcie się nie uda (obiekt zajmuje poniżej 0,5% albo ponad 97% kadru), zostaje obraz z tłem i ostrzeżenie w `warnings`; generacja nie przepada.
 - Nie dotyczy stylu `texture`. `process_game_asset` z `alpha` i `seamless` odmawia dla zasobów, które już są bez tła. `generate_model_3d` korzysta z tej samej maski.
 - Ograniczenia: białe obiekty na białym tle model rozpoznaje gorzej (wypełnianie dziur łata większość takich przypadków); cienie i elementy sceny przy obiekcie mogą zostać w masce jako szary kształt.
+
+## Zestawy do gry (animacje, warianty, kafelki)
+Zakładka „Zestawy do gry” albo narzędzia MCP. Przykład dla tower defense: `generate_asset` (wieża lub postać, `transparent: true`), potem `generate_variants` (poziomy ulepszeń), `generate_animation` (chód wroga) i `generate_tileset` (droga na trawie).
+
+Modele do animacji i wariantów pobiera (po zgodzie) skrypt, razem około 25 GB. Kafelki działają bez nich.
+```powershell
+powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1                  # -ListOnly = tylko lista
+powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Only animation  # albo: variants
+```
+Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
+
+**Animacja (`generate_animation`).** Obiekt trafia na jednolite tło w kolorze, którego sam nie ma, Wan 2.2 TI2V 5B robi z niego krótkie wideo, a aplikacja wybiera klatki, wycina tło i kadruje wszystkie klatki tak samo, żeby postać nie skakała. Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`.
+- `loop` (domyślnie włączone) kończy ruch w pozie startowej. Dla ataku albo śmierci ustaw `false`.
+- Opisuj jeden prosty ruch, po angielsku. Gdy postać stoi albo tło się zmieniło, odpowiedź ma ostrzeżenie w `warnings`: zmień `seed` lub opis.
+- Model wideo potrafi zmienić drobne szczegóły postaci między klatkami, więc klatki warto obejrzeć przed użyciem.
+
+**Warianty (`generate_variants`).** FLUX.2 klein dostaje obraz z biblioteki jako wzorzec i rysuje ten sam obiekt w nowej wersji. Gotowe listy: `upgrade_levels`, `directions_4`, `directions_8`; można też podać własne opisy. To samo daje `generate_asset` z referencją `mode: "subject"`. Dodanie tego modelu nie zmienia modelu domyślnego.
+
+**Kafelki (`generate_tileset`).** Z dwóch tekstur powstaje 16 kafelków: `path` (droga) albo `terrain` (brzeg dwóch terenów). Kształt granicy liczy program, a nie model AI, więc sąsiednie kafelki zawsze się łączą. Numer kafelka to suma: dla `path` boki z drogą (góra 1, prawo 2, dół 4, lewo 8), dla `terrain` rogi z drugim terenem (lewy górny 1, prawy górny 2, prawy dolny 4, lewy dolny 8). `sample_map.png` pokazuje przykładową mapę.
+
+Stan: kafelki są sprawdzone testami. Przebieg animacji i wariantów sprawdzono tylko z atrapą modelu, bez karty graficznej; jakość prawdziwych wyników i zużycie VRAM trzeba potwierdzić (testy 9 i 10 w `--run-tests`).
 
 ## Modele 3D
 `generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
@@ -78,7 +100,7 @@ stdio (np. Claude Code):
 ```
 HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nasłuch tylko na 127.0.0.1. Tryb bez GUI: `truchan.exe --mcp-http`.
 
-Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `save_style_preset`, `get_system_capabilities`, `list_models`.
+Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `generate_animation`, `generate_variants`, `generate_tileset`, `save_style_preset`, `get_system_capabilities`, `list_models`.
 `generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku. Zatwierdzony szkic powiększasz bez zmiany kompozycji: `upscale_asset` (ESRGAN 4x) albo `generate_asset` z tym samym promptem i seedem, `mode=final`, rozmiarem szkicu i `hires_scale=2` (siła dopracowania `hires_strength`, domyślnie 0.4). Sam `mode=final` w innym rozmiarze daje inną scenę; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
 ## Bezpieczeństwo i niezawodność

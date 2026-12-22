@@ -33,7 +33,7 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
 }
 
 pub fn run_all(core: &Core) -> Vec<TestResult> {
-    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core), transparent(core)];
+    let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core), transparent(core), tileset(core), animation(core), variants(core)];
     // Testy nie zostawiają śladów w bibliotece użytkownika.
     for a in core.assets().into_iter().filter(|a| a.tags.iter().any(|t| t.starts_with("selftest"))) {
         let _ = core.delete_asset(&a.id);
@@ -198,6 +198,96 @@ fn transparent(core: &Core) -> TestResult {
         }
     }
     r(n, Status::Pass, detail)
+}
+
+/// Obraz testowy w bibliotece (bez modelu AI), usuwany razem z innymi zasobami `selftest`.
+fn synthetic(core: &Core, id: &str, img: image::DynamicImage, style: Option<&str>, prompt: &str) -> Result<String, String> {
+    let dir = core.cfg.data_dir.join("assets").join(id);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let p = dir.join("image.png");
+    img.save(&p).map_err(|e| e.to_string())?;
+    let path = p.to_string_lossy().into_owned();
+    let _ = core.delete_asset_entry(id);
+    core.add_asset(crate::core::Asset {
+        id: id.into(), created: 0, prompt: prompt.into(), negative: String::new(), style: style.map(String::from), mode: "selftest".into(), model: String::new(), seed: 1,
+        width: img.width(), height: img.height(), steps: 0, cfg: 0.0, image_path: path.clone(), thumb_path: path, pbr: Default::default(), mesh: Default::default(),
+        sprites: Default::default(), transparent: img.color().has_alpha(), source_path: None, tags: vec!["selftest-sets".into()], parent_id: None, refs: vec![],
+    })?;
+    Ok(id.into())
+}
+
+/// Test 8: kafelki map (bez modeli AI): wszystkie dozwolone pary muszą się zgadzać na krawędziach.
+fn tileset(core: &Core) -> TestResult {
+    use crate::gamesets::TilesetRequest;
+    use image::{Rgb, RgbImage};
+    let n = "8. Kafelki map";
+    let run = || -> Result<String, String> {
+        let g = synthetic(core, "selftest-ground", RgbImage::from_pixel(64, 64, Rgb([60, 140, 50])).into(), Some("texture"), "grass")?;
+        let o = synthetic(core, "selftest-over", RgbImage::from_pixel(64, 64, Rgb([200, 170, 100])).into(), Some("texture"), "dirt")?;
+        let mut out = vec![];
+        for kind in ["path", "terrain"] {
+            let r = core.generate_tileset(TilesetRequest { kind: Some(kind.into()), ground_asset_id: Some(g.clone()), over_asset_id: Some(o.clone()), tile_size: Some(64), tags: vec!["selftest-sets".into()], ..Default::default() })?;
+            let seam = r.details["worst_seam"].as_f64().unwrap_or(999.0);
+            let files = std::fs::read_dir(&r.asset.sprites["tiles"]).map_err(|e| e.to_string())?.count();
+            if seam > 9.0 || files != 16 {
+                return Err(format!("{kind}: szew {seam:.1}, plików {files}"));
+            }
+            out.push(format!("{kind}: 16 kafelków, szew {seam:.1}"));
+        }
+        Ok(out.join("; "))
+    };
+    match run() {
+        Ok(d) => r(n, Status::Pass, d),
+        Err(e) => r(n, Status::Fail, e),
+    }
+}
+
+/// Test 9: animacja prawdziwym modelem wideo (kilka minut).
+fn animation(core: &Core) -> TestResult {
+    use crate::gamesets::AnimationRequest;
+    let n = "9. Animacja klatkowa";
+    if !core.animation_ready() {
+        return r(n, Status::Skipped, format!("brak modelu wideo w {} (fetch-game-models.ps1)", core.cfg.models_dir.join("video").display()));
+    }
+    let ball = image::RgbaImage::from_fn(256, 256, |x, y| {
+        let d = ((x as f32 - 128.0).powi(2) + (y as f32 - 128.0).powi(2)).sqrt();
+        if d > 90.0 { image::Rgba([0; 4]) } else { let l = 1.0 - d / 140.0; image::Rgba([(230.0 * l) as u8, (120.0 * l) as u8, (30.0 * l) as u8, 255]) }
+    });
+    let res = synthetic(core, "selftest-ball", ball.into(), None, "an orange rubber ball").and_then(|id| {
+        core.generate_animation(AnimationRequest { asset_id: Some(id), motion: "bouncing up and down in place".into(), frames: Some(4), video_frames: Some(17), seed: Some(5), tags: vec!["selftest-sets".into()], ..Default::default() })
+    });
+    match res {
+        Err(e) => r(n, Status::Fail, e),
+        Ok(a) => {
+            let frames = std::fs::read_dir(&a.asset.sprites["frames"]).map(|d| d.count()).unwrap_or(0);
+            let corner = image::open(&a.asset.image_path).map(|i| i.to_rgba8().get_pixel(0, 0).0[3]).unwrap_or(255);
+            let status = if frames == 4 && corner < 10 { Status::Pass } else { Status::Fail };
+            r(n, status, format!("{frames} klatki, róg alfa={corner}, {:.0}s, {}; uwagi: {:?}", a.secs, a.details, a.warnings))
+        }
+    }
+}
+
+/// Test 10: wariant obiektu na podstawie wzorca (FLUX.2 klein). Sprawdza, że powstał obraz; podobieństwo ocenia człowiek.
+fn variants(core: &Core) -> TestResult {
+    use crate::gamesets::VariantsRequest;
+    let n = "10. Warianty obiektu (FLUX.2 klein)";
+    if let Some(why) = ready(core) {
+        return r(n, Status::Skipped, why);
+    }
+    if !core.list_models().iter().any(|m| m.kind == "checkpoint" && crate::core::is_flux2_klein(&m.name)) {
+        return r(n, Status::Skipped, format!("brak FLUX.2 klein w {} (fetch-game-models.ps1)", core.cfg.models_dir.join("checkpoints").display()));
+    }
+    let src = match core.generate(GenRequest { prompt: "a small round stone tower with a red roof".into(), width: Some(512), height: Some(512), seed: Some(11), transparent: Some(true), tags: vec!["selftest-sets".into()], ..Default::default() }) {
+        Ok(s) => s.asset,
+        Err(e) => return r(n, Status::Fail, e),
+    };
+    match core.generate_variants(VariantsRequest { asset_id: src.id.clone(), variants: vec!["the roof is blue".into()], tags: vec!["selftest-sets".into()], ..Default::default() }) {
+        Err(e) => r(n, Status::Fail, e),
+        Ok(v) => match v.items.first() {
+            Some(i) if pixels_ok(&i.asset.image_path).is_ok() => r(n, Status::Pass, format!("{:.1}s [{}], {}; podobieństwo do wzorca oceń na własnym obrazie", i.secs, i.engine, i.asset.model)),
+            _ => r(n, Status::Fail, format!("pusty wynik: {:?}", v.errors)),
+        },
+    }
 }
 
 /// Test 6: LoRA z promptu musi realnie zmieniać obraz także na serwerze (sd-server sam ignoruje znaczniki `<lora:..>`).
