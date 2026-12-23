@@ -1,11 +1,14 @@
 mod config;
 mod core;
+mod gamesets;
 mod gui;
 mod hw;
 mod mcp;
 mod postprocess;
 mod preview;
 mod selftest;
+mod sprites;
+mod tiles;
 
 use std::sync::Arc;
 

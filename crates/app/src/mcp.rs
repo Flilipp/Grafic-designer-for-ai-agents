@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 pub fn tools() -> Value {
     let refs = json!({"type":"array","description":"Obrazy referencyjne (używany jest pierwszy)","items":{"type":"object",
-        "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style","canny","depth","structure"],"description":"style = img2img o niskiej sile (brak IP-Adapter); canny/depth/structure = ControlNet (model w models/controlnet; obraz referencyjny musi być gotową mapą krawędzi/głębi)"},"strength":{"type":"number","minimum":0,"maximum":1}},
+        "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style","canny","depth","structure","subject"],"description":"subject = zachowaj ten sam obiekt (FLUX.2 klein; można podać kilka obrazów); style = img2img o niskiej sile (brak IP-Adapter); canny/depth/structure = ControlNet (model w models/controlnet; obraz referencyjny musi być gotową mapą krawędzi/głębi)"},"strength":{"type":"number","minimum":0,"maximum":1}},
         "required":["path"]}});
     json!([
       {"name":"generate_asset","description":"Generuje obraz z promptu i opcjonalnych referencji. mode=auto zwraca szybki szkic (512px) z podpowiedzią kolejnego kroku; final = pełna rozdzielczość. Wywołanie trwa od sekund do minut.",
@@ -29,6 +29,12 @@ pub fn tools() -> Value {
        "inputSchema":{"type":"object","properties":{"name":{"type":"string"},"keywords":{"type":"string"},"negative":{"type":"string"},"loras":{"type":"array","items":{"type":"object","properties":{"name":{"type":"string"},"weight":{"type":"number"}},"required":["name","weight"]}},"reference_image":{"type":"string"}},"required":["name","keywords"]}},
       {"name":"generate_model_3d","description":"Tworzy model 3D (GLB + OBJ z teksturą albo kolorami wierzchołków, gładkimi normalnymi i szczelną siatką, TripoSR); w odpowiedzi jest arkusz z czterema widokami modelu z opisu tekstowego albo z istniejącego zasobu (asset_id). Obiekt musi dać się wyciąć z jednolitego tła; przy prompcie aplikacja sama generuje obraz na białym tle. Trwa od kilkudziesięciu sekund do kilku minut.",
        "inputSchema":{"type":"object","properties":{"prompt":{"type":"string","description":"opis jednego obiektu, np. 'wooden treasure chest'"},"asset_id":{"type":"string"},"seed":{"type":"integer"},"model":{"type":"string"},"faces":{"type":"integer","description":"docelowa liczba trójkątów, domyślnie 20000, 0 = bez redukcji"},"resolution":{"type":"integer","description":"marching cubes 64..512, domyślnie 384"},"threshold":{"type":"number","description":"próg gęstości marching cubes, domyślnie 25; obniż (3-10), gdy bryła wychodzi wydrążona lub chuda (np. błyszczące, nasycone obiekty)"},"texture_res":{"type":"integer","description":"tekstura 256..4096, domyślnie 1024; 0 = kolory wierzchołków"},"alpha_tolerance":{"type":"number","default":40},"tags":{"type":"array","items":{"type":"string"}}}}},
+      {"name":"generate_animation","description":"Animacja klatkowa postaci lub obiektu: z obrazu (asset_id) albo opisu (prompt) robi serię klatek PNG bez tła, arkusz sprite'ów (sheet.png), opis JSON (układ Aseprite) i GIF. Wymaga modelu Wan 2.2 TI2V 5B (get_system_capabilities.animation_ready). Trwa kilka minut. W odpowiedzi jest arkusz: sprawdź, czy ruch i sylwetka są poprawne.",
+       "inputSchema":{"type":"object","properties":{"asset_id":{"type":"string","description":"obraz postaci, najlepiej z transparent=true i całą sylwetką w kadrze"},"prompt":{"type":"string","description":"opis postaci po angielsku, gdy nie ma asset_id"},"motion":{"type":"string","description":"jeden powtarzalny ruch po angielsku, np. 'walking in place, side view', 'idle breathing', 'swinging a sword'"},"frames":{"type":"integer","default":8,"minimum":2,"maximum":64},"fps":{"type":"number","default":10},"loop":{"type":"boolean","default":true,"description":"ruch wraca do pozy startowej; false dla ataku albo śmierci"},"frame_size":{"type":"integer","default":256,"description":"dłuższy bok klatki w px, 16..1024"},"video_frames":{"type":"integer","default":33,"description":"długość wideo źródłowego (24 kl./s), postać 4n+1, 5..121; więcej = dłuższy ruch i dłuższe liczenie"},"steps":{"type":"integer"},"cfg":{"type":"number"},"seed":{"type":"integer"},"model":{"type":"string","description":"nazwa modelu wideo z list_models"},"tags":{"type":"array","items":{"type":"string"}}},"required":["motion"]}},
+      {"name":"generate_variants","description":"Ten sam obiekt w kilku wersjach z zachowaniem wyglądu: skiny, poziomy ulepszeń wieży, widoki z różnych stron. Wymaga modelu FLUX.2 klein. Każdy wariant to osobny zasób z parent_id.",
+       "inputSchema":{"type":"object","properties":{"asset_id":{"type":"string"},"variants":{"type":"array","items":{"type":"string"},"description":"po angielsku, np. ['made of ice', 'golden, with red flags']; razem z presetem najwyżej 16"},"preset":{"type":"string","enum":["upgrade_levels","directions_4","directions_8"]},"seed":{"type":"integer"},"model":{"type":"string"},"transparent":{"type":"boolean","description":"domyślnie jak w zasobie źródłowym"},"tags":{"type":"array","items":{"type":"string"}}},"required":["asset_id"]}},
+      {"name":"generate_tileset","description":"16 pasujących do siebie kafelków mapy z dwóch tekstur: kind=path (droga: proste, zakręty, skrzyżowania, końce) albo kind=terrain (brzeg dwóch terenów, np. trawa i woda). Zwraca arkusz, osobne pliki, JSON z numeracją i przykładową mapę. Nie wymaga dodatkowych modeli.",
+       "inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["path","terrain"],"default":"path"},"ground_asset_id":{"type":"string"},"ground_prompt":{"type":"string","description":"podłoże, np. 'short green grass'"},"over_asset_id":{"type":"string"},"over_prompt":{"type":"string","description":"droga albo drugi teren, np. 'dry dirt', 'clear water'"},"tile_size":{"type":"integer","default":128,"description":"16..512"},"path_width":{"type":"number","default":0.5,"description":"szerokość drogi jako część kafelka, 0.2..0.8"},"roughness":{"type":"number","default":0.5,"description":"0 = gładki brzeg, 1 = postrzępiony"},"edge":{"type":"number","default":0.3,"description":"przyciemnienie wzdłuż brzegu, 0..1"},"seed":{"type":"integer"},"model":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}}},
       {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
       {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
     ])
@@ -36,6 +42,25 @@ pub fn tools() -> Value {
 
 fn text(v: &Value, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":serde_json::to_string_pretty(v).unwrap()}],"isError":is_error})
+}
+
+/// Dokłada obraz do odpowiedzi, żeby agent widział wynik bez czytania pliku.
+fn attach(out: &mut Value, path: &str) {
+    if let Ok(b) = std::fs::read(path) {
+        let data = base64::engine::general_purpose::STANDARD.encode(b);
+        out["content"].as_array_mut().unwrap().push(json!({"type":"image","data":data,"mimeType":"image/png"}));
+    }
+}
+
+fn set_reply(r: Result<crate::gamesets::SetReply, String>) -> Value {
+    match r {
+        Ok(r) => {
+            let mut out = text(&json!(r), false);
+            attach(&mut out, &r.preview);
+            out
+        }
+        Err(e) => text(&json!({"error": e}), true),
+    }
 }
 
 fn call_tool(core: &Core, name: &str, args: Value) -> Value {
@@ -77,6 +102,25 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
                     out
                 }
                 Err(e) => text(&json!({"error": e}), true),
+            },
+        },
+        "generate_animation" => match serde_json::from_value(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => set_reply(core.generate_animation(req)),
+        },
+        "generate_tileset" => match serde_json::from_value(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => set_reply(core.generate_tileset(req)),
+        },
+        "generate_variants" => match serde_json::from_value(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => match core.generate_variants(req) {
+                Err(e) => text(&json!({"error": e}), true),
+                Ok(r) => {
+                    let mut out = text(&json!(r), false);
+                    r.items.iter().for_each(|i| attach(&mut out, &i.asset.thumb_path));
+                    out
+                }
             },
         },
         "save_style_preset" => match serde_json::from_value::<crate::core::StylePreset>(args) {
@@ -262,7 +306,7 @@ mod tests {
         assert_eq!(r["result"]["serverInfo"]["name"], "truchan");
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "generate_model_3d", "get_system_capabilities", "list_models"]);
+        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "generate_model_3d", "generate_animation", "generate_variants", "generate_tileset", "get_system_capabilities", "list_models"]);
         assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);

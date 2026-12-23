@@ -37,6 +37,11 @@ fn run(job: Job, pool: &mut server::Pool) -> Outcome {
     match job {
         Job::Ping => Outcome::Pong,
         Job::Gen(g) => gen(g, pool),
+        // model wideo potrzebuje całego VRAM: serwer obrazów musi go oddać
+        Job::Animate(a) => {
+            pool.release_gpu(a.timeout_secs);
+            animate(a)
+        }
         // upscale i TripoSR potrzebują VRAM: serwer trzymający model musi go oddać
         Job::Upscale(u) => {
             pool.release_gpu(u.timeout_secs);
@@ -84,6 +89,9 @@ fn gen(g: GenJob, pool: &mut server::Pool) -> Outcome {
     if let Some(i) = &g.init_image {
         cmd.args(["-i", i, "--strength", &g.strength.to_string()]);
     }
+    for r in &g.ref_images {
+        cmd.args(["-r", r]);
+    }
     if let Some(d) = &g.lora_dir {
         cmd.args(["--lora-model-dir", d]);
     }
@@ -105,6 +113,41 @@ fn gen(g: GenJob, pool: &mut server::Pool) -> Outcome {
             Outcome::Done { out_path, secs, it_per_s, engine }
         }
         other => other,
+    }
+}
+
+fn animate_args(a: &AnimateJob) -> Vec<String> {
+    let pattern = std::path::Path::new(&a.out_dir).join("frame_%03d.png");
+    let mut v: Vec<String> = vec!["-M".into(), "vid_gen".into()];
+    v.extend(a.model_args.iter().chain(&a.profile_args).chain(&a.sample_args).cloned());
+    v.extend(
+        [
+            "-p", &a.prompt, "-n", &a.negative, "-W", &a.width.to_string(), "-H", &a.height.to_string(),
+            "--steps", &a.steps.to_string(), "--cfg-scale", &a.cfg.to_string(), "-s", &a.seed.to_string(),
+            "--video-frames", &a.video_frames.to_string(), "-i", &a.init_image, "-o", &pattern.to_string_lossy(),
+        ]
+        .map(String::from),
+    );
+    if let Some(e) = &a.end_image {
+        v.extend(["--end-img".into(), e.clone()]);
+    }
+    v
+}
+
+fn animate(a: AnimateJob) -> Outcome {
+    if !std::path::Path::new(&a.sd_exe).is_file() {
+        return err("sd_failed", format!("brak pliku sd: {} (uruchom fetch-binaries.ps1)", a.sd_exe));
+    }
+    if let Err(e) = std::fs::create_dir_all(&a.out_dir) {
+        return err("sd_failed", format!("{}: {e}", a.out_dir));
+    }
+    let first = std::path::Path::new(&a.out_dir).join("frame_000.png");
+    let _ = std::fs::remove_file(&first);
+    let mut cmd = Command::new(&a.sd_exe);
+    cmd.args(animate_args(&a));
+    match exec_raw(cmd, &first.to_string_lossy(), a.timeout_secs) {
+        Ok((log, secs)) => Outcome::Done { out_path: a.out_dir, secs, it_per_s: parse_speed(&log), engine: "cli".into() },
+        Err(e) => e,
     }
 }
 
@@ -237,6 +280,19 @@ fn parse_speed(log: &str) -> Option<f32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animate_args_carry_start_and_end_frame() {
+        let mut a = AnimateJob { init_image: "s.png".into(), video_frames: 33, out_dir: "out".into(), model_args: vec!["--diffusion-model".into(), "w.gguf".into()], ..Default::default() };
+        let has = |v: &[String], k: &str, x: &str| v.windows(2).any(|w| w[0] == k && w[1] == x);
+        let v = animate_args(&a);
+        assert!(has(&v, "-M", "vid_gen") && has(&v, "--diffusion-model", "w.gguf") && has(&v, "-i", "s.png") && has(&v, "--video-frames", "33"));
+        assert!(!v.contains(&"--end-img".to_string()));
+        assert!(v.iter().any(|x| x.ends_with("frame_%03d.png")));
+        a.end_image = Some("s.png".into());
+        assert!(has(&animate_args(&a), "--end-img", "s.png"));
+    }
+
     #[test]
     fn speed_parsing() {
         assert_eq!(parse_speed("|==| 4/4 - 3.50it/s"), Some(3.5));

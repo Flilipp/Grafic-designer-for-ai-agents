@@ -17,6 +17,8 @@ pub struct GenJob {
     pub seed: i64,
     pub init_image: Option<String>,
     pub strength: f32,
+    /// obrazy wzorcowe dla modeli edycyjnych (FLUX.2 klein): `-r` w sd-cli, `ref_images` w sd-server
+    pub ref_images: Vec<String>,
     pub lora_dir: Option<String>,
     pub out_path: String,
     pub timeout_secs: u64,
@@ -34,6 +36,30 @@ pub struct GenJob {
     pub use_server: bool,
     /// po tylu sekundach bezczynności serwer zwalnia wagi z VRAM/RAM (proces zostaje)
     pub server_idle_secs: u32,
+}
+
+/// Krótkie wideo z obrazu startowego (`sd-cli -M vid_gen`), zapisane jako kolejne klatki PNG.
+#[derive(Serialize, Deserialize, Debug, Clone, Default)]
+pub struct AnimateJob {
+    pub sd_exe: String,
+    pub model_args: Vec<String>,
+    pub profile_args: Vec<String>,
+    /// flagi próbkowania zależne od modelu (--sampling-method, --flow-shift, --sigmas...)
+    pub sample_args: Vec<String>,
+    pub prompt: String,
+    pub negative: String,
+    pub width: u32,
+    pub height: u32,
+    pub steps: u32,
+    pub cfg: f32,
+    pub seed: i64,
+    pub init_image: String,
+    /// ten sam obraz co `init_image` = ruch wraca do pozy startowej (pętla)
+    pub end_image: Option<String>,
+    pub video_frames: u32,
+    /// folder na klatki `frame_000.png`, `frame_001.png`...
+    pub out_dir: String,
+    pub timeout_secs: u64,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
@@ -82,6 +108,7 @@ pub struct CutoutJob {
 pub enum Job {
     Ping,
     Gen(GenJob),
+    Animate(AnimateJob),
     Upscale(UpscaleJob),
     Mesh3d(Mesh3dJob),
     Cutout(CutoutJob),
