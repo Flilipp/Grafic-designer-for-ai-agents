@@ -128,9 +128,6 @@ fn animate_args(a: &AnimateJob) -> Vec<String> {
         ]
         .map(String::from),
     );
-    if let Some(e) = &a.end_image {
-        v.extend(["--end-img".into(), e.clone()]);
-    }
     v
 }
 
@@ -282,15 +279,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn animate_args_carry_start_and_end_frame() {
-        let mut a = AnimateJob { init_image: "s.png".into(), video_frames: 33, out_dir: "out".into(), model_args: vec!["--diffusion-model".into(), "w.gguf".into()], ..Default::default() };
+    fn animate_args_carry_start_frame_and_output_pattern() {
+        let a = AnimateJob { init_image: "s.png".into(), video_frames: 33, out_dir: "out".into(), model_args: vec!["--diffusion-model".into(), "w.gguf".into()], ..Default::default() };
         let has = |v: &[String], k: &str, x: &str| v.windows(2).any(|w| w[0] == k && w[1] == x);
         let v = animate_args(&a);
         assert!(has(&v, "-M", "vid_gen") && has(&v, "--diffusion-model", "w.gguf") && has(&v, "-i", "s.png") && has(&v, "--video-frames", "33"));
-        assert!(!v.contains(&"--end-img".to_string()));
         assert!(v.iter().any(|x| x.ends_with("frame_%03d.png")));
-        a.end_image = Some("s.png".into());
-        assert!(has(&animate_args(&a), "--end-img", "s.png"));
     }
 
     #[test]

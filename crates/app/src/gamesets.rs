@@ -3,6 +3,7 @@ use crate::core::{Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
 use crate::{sprites, tiles};
 use common::*;
 use image::RgbaImage;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
@@ -108,13 +109,23 @@ fn wan_args(m: &ModelInfo, all: &[ModelInfo]) -> Result<(Vec<String>, Vec<String
     })
 }
 
+/// Polecenie edycji. Bez powtarzania opisu źródła: opisane na nowo stare materiały i kolory blokują zmianę.
+fn variant_prompt(v: &str, transparent: bool) -> String {
+    format!(
+        "Change the object from the reference image. New version: {}. Keep the same object, silhouette, camera angle, art style and outlines as in the reference image unless stated otherwise.{}",
+        v.trim().trim_end_matches('.'),
+        if transparent { " Single object, isolated on a plain white background, no shadow, no floor." } else { "" }
+    )
+}
+
 fn preset_variants(name: &str) -> Result<Vec<String>, String> {
-    let view = |v: &str| format!("{v}, same pose and scale");
+    let view = |v: &str| format!("the same object seen from another side: {v}, same pose and scale");
     Ok(match name {
         "upgrade_levels" => vec![
-            "upgrade level 1: basic small version, simple materials, few details".into(),
-            "upgrade level 2: reinforced version, slightly bigger, better materials, added details".into(),
-            "upgrade level 3: ultimate version, biggest, ornate, powerful glowing details".into(),
+            // konkretne elementy: ogólne "better, more ornate" model prawie pomija (sprawdzone na FLUX.2 klein)
+            "its weak starting version: worn and simple, rough wood and plain materials, no decorations".into(),
+            "its reinforced version: add iron bands, metal rivets, a few armor plates and a second banner".into(),
+            "its ultimate upgraded version: add golden ornaments, thick metal armor plates, spikes, banners and large glowing blue crystals. It is taller and more massive".into(),
         ],
         "directions_4" => ["front view facing the viewer", "right side view facing right", "back view facing away", "left side view facing left"].map(view).to_vec(),
         "directions_8" => [
@@ -247,7 +258,6 @@ impl Core {
             cfg,
             seed,
             init_image: text(&start_path),
-            end_image: looped.then(|| text(&start_path)),
             video_frames,
             out_dir: text(&raw),
             timeout_secs: 3600,
@@ -264,15 +274,22 @@ impl Core {
         if total < 2 {
             return Err(format!("model wideo zwrócił {total} klatek"));
         }
-        let picked = sprites::pick_frames(total, want as usize, looped);
+        let mut video: Vec<image::RgbImage> = (0..total)
+            .map(|i| image::open(raw.join(format!("frame_{i:03}.png"))).map(|x| x.to_rgb8()).map_err(|e| e.to_string()))
+            .collect::<Result<_, _>>()?;
+        let mut keyed: Vec<(RgbaImage, f32)> = video.par_iter().map(|f| sprites::key_out(f, key, key_dist)).collect();
+        let (from, to) = if looped {
+            let all: Vec<RgbaImage> = keyed.iter().map(|k| k.0.clone()).collect();
+            sprites::find_loop(&all, (want as usize).max(total / 4)).unwrap_or((0, total - 1))
+        } else {
+            (0, total - 1)
+        };
+        let picked: Vec<usize> = sprites::pick_frames(to - from + 1, want as usize, looped).into_iter().map(|i| i + from).collect();
         if picked.len() < want as usize {
             warnings.push(format!("wideo ma tylko {total} klatek, więc animacja ma {} zamiast {want}", picked.len()));
         }
-        let video: Vec<image::RgbImage> = picked
-            .iter()
-            .map(|i| image::open(raw.join(format!("frame_{i:03}.png"))).map(|x| x.to_rgb8()).map_err(|e| e.to_string()))
-            .collect::<Result<_, _>>()?;
-        let keyed: Vec<(RgbaImage, f32)> = video.iter().map(|f| sprites::key_out(f, key, key_dist)).collect();
+        video = picked.iter().map(|i| video[*i].clone()).collect();
+        keyed = picked.iter().map(|i| keyed[*i].clone()).collect();
         let worst = keyed.iter().map(|k| k.1).fold(1.0, f32::min);
         // tło nie zostało jednolite: segmentacja dla WSZYSTKICH klatek, bo mieszanie metod dałoby migotanie
         let (cut, method): (Vec<RgbaImage>, String) = if worst < 0.85 {
@@ -334,7 +351,7 @@ impl Core {
         guard.1 = true;
         Ok(SetReply {
             asset, secs, warnings,
-            details: serde_json::json!({"frames": frames.len(), "frame_width": w, "frame_height": h, "columns": cols, "fps": fps, "loop": looped, "cutout": method, "motion": motion}),
+            details: serde_json::json!({"frames": frames.len(), "frame_width": w, "frame_height": h, "columns": cols, "fps": fps, "loop": looped, "cutout": method, "motion": motion, "video_range": [from, to]}),
             preview: text(&sheet_path),
         })
     }
@@ -356,11 +373,7 @@ impl Core {
         let mut out = VariantsReply { items: vec![], errors: vec![] };
         for v in list {
             let r = self.generate(GenRequest {
-                prompt: format!(
-                    "The same object as in the reference image: {}. New version: {v}. Keep the same design, proportions, camera angle unless stated otherwise, colors and art style.{}",
-                    src.prompt.trim_end_matches('.'),
-                    if transparent { " Single object, isolated on a plain white background, no shadow, no floor." } else { "" }
-                ),
+                prompt: variant_prompt(&v, transparent),
                 width: Some(w),
                 height: Some(h),
                 seed: Some(seed),

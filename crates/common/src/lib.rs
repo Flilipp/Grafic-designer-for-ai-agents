@@ -54,8 +54,6 @@ pub struct AnimateJob {
     pub cfg: f32,
     pub seed: i64,
     pub init_image: String,
-    /// ten sam obraz co `init_image` = ruch wraca do pozy startowej (pętla)
-    pub end_image: Option<String>,
     pub video_frames: u32,
     /// folder na klatki `frame_000.png`, `frame_001.png`...
     pub out_dir: String,

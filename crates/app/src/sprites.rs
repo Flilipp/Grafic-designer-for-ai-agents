@@ -11,11 +11,22 @@ fn dist(a: [u8; 3], b: [u8; 3]) -> f32 {
     (0..3).map(|i| (a[i] as f32 - b[i] as f32).powi(2)).sum::<f32>().sqrt()
 }
 
+/// Odległość od koloru tła, w której cień liczy się jako tło: cień to ten sam kolor, tylko ciemniejszy.
+/// Prawie czarne piksele (kontur obiektu) mierzymy zwykłą odległością.
+fn key_dist(p: [u8; 3], bg: [u8; 3]) -> f32 {
+    let (p, b) = (p.map(|c| c as f32), bg.map(|c| c as f32));
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let t = dot(p, b) / dot(b, b).max(1.0);
+    let len = |k: f32| (0..3).map(|i| (p[i] - k * b[i]).powi(2)).sum::<f32>().sqrt();
+    let s = ((t - 0.3) / 0.2).clamp(0.0, 1.0);
+    len(1.0) * (1.0 - s) + len(t.min(1.0)) * s
+}
+
 /// (nazwa koloru, kolor, odległość najbliższych 5% pikseli obiektu od tego koloru)
 pub fn pick_key(obj: &RgbaImage) -> (&'static str, [u8; 3], f32) {
     KEYS.iter()
         .map(|(n, k)| {
-            let mut d: Vec<f32> = obj.pixels().filter(|p| p.0[3] > 200).step_by(7).map(|p| dist([p.0[0], p.0[1], p.0[2]], *k)).collect();
+            let mut d: Vec<f32> = obj.pixels().filter(|p| p.0[3] > 200).step_by(7).map(|p| key_dist([p.0[0], p.0[1], p.0[2]], *k)).collect();
             d.sort_by(f32::total_cmp);
             (*n, *k, d.get(d.len() / 20).copied().unwrap_or(255.0))
         })
@@ -73,12 +84,39 @@ pub fn start_frame(obj: &RgbaImage, w: u32, h: u32, key: [u8; 3], fill: f32) -> 
     Some(flatten(&canvas, key))
 }
 
-/// Które klatki wideo trafiają do animacji. W pętli ostatnia klatka wideo to powtórzona pierwsza, więc jej nie bierzemy.
+/// Które klatki wideo trafiają do animacji. W pętli ostatnia klatka odcinka to powtórzona pierwsza, więc jej nie bierzemy.
 pub fn pick_frames(total: usize, want: usize, looped: bool) -> Vec<usize> {
     let want = want.min(if looped { total.saturating_sub(1) } else { total }).max(1);
     let span = total.saturating_sub(1) as f32;
     let div = if looped { want } else { (want - 1).max(1) } as f32;
     (0..want).map(|i| (i as f32 * span / div).round() as usize).collect()
+}
+
+/// Najlepsze miejsce na pętlę: (początek, koniec), gdzie klatka `koniec` wygląda jak `początek`, a pomiędzy jest ruch.
+/// Podanie modelowi tej samej klatki na początek i koniec daje postać, która stoi, dlatego pętlę szukamy w gotowym wideo.
+/// Pierwsze klatki pomijamy: model zmienia w nich kolory i rozmywa szczegóły.
+pub fn find_loop(frames: &[RgbaImage], min_len: usize) -> Option<(usize, usize)> {
+    let small: Vec<Vec<f32>> = frames
+        .par_iter()
+        .map(|f| resize_rgba(f, 64, 64).pixels().flat_map(|p| { let a = p.0[3] as f32 / 255.0; [p.0[0] as f32 * a, p.0[1] as f32 * a, p.0[2] as f32 * a, p.0[3] as f32] }).collect())
+        .collect();
+    let d = |a: usize, b: usize| small[a].iter().zip(&small[b]).map(|(x, y)| (x - y).abs()).sum::<f32>() / small[a].len() as f32;
+    let n = frames.len();
+    let mut best: Option<(f32, usize, usize)> = None;
+    for i in (n / 10).max(1)..n {
+        let far: Vec<f32> = (i..n).map(|k| d(i, k)).collect();
+        for j in i + min_len..n {
+            // szew względem ruchu w środku: nieruchomy odcinek nie wygrywa samym podobieństwem
+            let inside = far[..j - i].iter().copied().fold(0.0, f32::max);
+            // poprzednie klatki też muszą pasować: ta sama poza w ruchu w drugą stronę to nie pętla
+            let seam = (far[j - i] + d(i - 1, j - 1)) / 2.0;
+            let score = (seam + 0.3) / (inside + 0.3);
+            if best.is_none_or(|b| score < b.0) {
+                best = Some((score, i, j));
+            }
+        }
+    }
+    best.map(|b| (b.1, b.2))
 }
 
 /// Wycina tło o znanym kolorze. Kolor jest mierzony z brzegu każdej klatki, bo model wideo lekko go zmienia.
@@ -92,16 +130,47 @@ pub fn key_out(img: &RgbImage, key: [u8; 3], object_dist: f32) -> (RgbaImage, f3
         v[v.len() / 2]
     });
     // tło, które przestało przypominać zadany kolor, to już nie jest nasze tło
-    let clean = if dist(bg, key) > 150.0 { 0.0 } else { border.iter().filter(|p| dist(**p, bg) < 60.0).count() as f32 / border.len() as f32 };
-    let hi = (object_dist * 0.6).clamp(60.0, 160.0);
+    let clean = if dist(bg, key) > 150.0 { 0.0 } else { border.iter().filter(|p| key_dist(**p, bg) < 60.0).count() as f32 / border.len() as f32 };
+    let hi = (object_dist * 0.6).clamp(50.0, 160.0);
     let lo = hi * 0.4;
     let mut out = RgbaImage::from_fn(w, h, |x, y| {
         let p = img.get_pixel(x, y).0;
-        let a = ((dist(p, bg) - lo) / (hi - lo)).clamp(0.0, 1.0);
+        let a = ((key_dist(p, bg) - lo) / (hi - lo)).clamp(0.0, 1.0);
         Rgba([p[0], p[1], p[2], (a * 255.0).round() as u8])
     });
+    drop_faint_specks(&mut out);
     unspill(&mut out);
     (out, clean)
+}
+
+/// Usuwa plamy, w których żaden piksel nie jest wyraźnie widoczny: to nierówności tła, a nie obiekt.
+/// Bez tego smugi migają w animacji i psują wspólne przycięcie klatek.
+fn drop_faint_specks(img: &mut RgbaImage) {
+    let (w, h) = (img.width() as usize, img.height() as usize);
+    let mut seen = vec![false; w * h];
+    for start in 0..w * h {
+        let alpha = |img: &RgbaImage, i: usize| img.get_pixel((i % w) as u32, (i / w) as u32).0[3];
+        if seen[start] || alpha(img, start) == 0 {
+            continue;
+        }
+        seen[start] = true;
+        let (mut blob, mut next, mut strongest) = (vec![start], 0, 0);
+        while next < blob.len() {
+            let i = blob[next];
+            next += 1;
+            strongest = strongest.max(alpha(img, i));
+            let (x, y) = (i % w, i / w);
+            for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
+                if !seen[n] && alpha(img, n) > 0 {
+                    seen[n] = true;
+                    blob.push(n);
+                }
+            }
+        }
+        if strongest < 200 {
+            blob.iter().for_each(|i| img.get_pixel_mut((i % w) as u32, (i / w) as u32).0[3] = 0);
+        }
+    }
 }
 
 /// Piksele brzegowe mają domieszkę koloru tła: dostają kolor najbliższego pewnego piksela z wnętrza obiektu.
@@ -278,6 +347,37 @@ mod tests {
         assert_eq!(pick_frames(33, 5, false), [0, 8, 16, 24, 32]);
         assert_eq!(pick_frames(5, 99, true), [0, 1, 2, 3]);
         assert_eq!(pick_frames(1, 4, false), [0]);
+    }
+
+    #[test]
+    fn loop_is_found_where_the_pose_repeats() {
+        // okres 12 klatek, wideo 31 klatek
+        let f: Vec<_> = (0..31).map(|i| ball(100, 50.0 + 20.0 * (i as f32 * std::f32::consts::TAU / 12.0).sin(), 50.0, 12.0, [200, 0, 0])).collect();
+        let (a, b) = find_loop(&f, 8).unwrap();
+        assert_eq!((b - a) % 12, 0, "{a}..{b}");
+        assert!(a >= 1);
+        assert!(find_loop(&f[..5], 8).is_none());
+    }
+
+    #[test]
+    fn faint_streaks_are_removed_but_the_object_stays() {
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([255, 0, 255]));
+        (0..64).for_each(|y| img.put_pixel(60, y, Rgb([255, 75, 255]))); // blada smuga
+        (20..40).for_each(|x| (20..40).for_each(|y| img.put_pixel(x, y, Rgb([200, 160, 90]))));
+        let (cut, _) = key_out(&img, [255, 0, 255], 200.0);
+        assert_eq!(bbox(&cut), Some((20, 20, 20, 20)));
+    }
+
+    #[test]
+    fn shadow_counts_as_background_but_dark_outline_does_not() {
+        let mut img = RgbImage::from_pixel(64, 64, Rgb([205, 5, 205]));
+        for x in 10..50 {
+            (50..56).for_each(|y| img.put_pixel(x, y, Rgb([125, 2, 120]))); // cień pod postacią
+            (20..40).for_each(|y| img.put_pixel(x, y, Rgb([22, 16, 14]))); // ciemny kontur
+        }
+        let (cut, _) = key_out(&img, [255, 0, 255], 200.0);
+        assert_eq!(cut.get_pixel(30, 53).0[3], 0);
+        assert_eq!(cut.get_pixel(30, 30).0[3], 255);
     }
 
     #[test]

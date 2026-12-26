@@ -60,7 +60,8 @@ powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
 
 **Animacja (`generate_animation`).** Obiekt trafia na jednolite tło w kolorze, którego sam nie ma, Wan 2.2 TI2V 5B robi z niego krótkie wideo, a aplikacja wybiera klatki, wycina tło i kadruje wszystkie klatki tak samo, żeby postać nie skakała. Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`.
-- `loop` (domyślnie włączone) kończy ruch w pozie startowej. Dla ataku albo śmierci ustaw `false`.
+- `loop` (domyślnie włączone) szuka w wideo miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
+- Cień na jednolitym tle jest wycinany razem z tłem.
 - Opisuj jeden prosty ruch, po angielsku. Gdy postać stoi albo tło się zmieniło, odpowiedź ma ostrzeżenie w `warnings`: zmień `seed` lub opis.
 - Model wideo potrafi zmienić drobne szczegóły postaci między klatkami, więc klatki warto obejrzeć przed użyciem.
 
@@ -68,7 +69,11 @@ Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo
 
 **Kafelki (`generate_tileset`).** Z dwóch tekstur powstaje 16 kafelków: `path` (droga) albo `terrain` (brzeg dwóch terenów). Kształt granicy liczy program, a nie model AI, więc sąsiednie kafelki zawsze się łączą. Numer kafelka to suma: dla `path` boki z drogą (góra 1, prawo 2, dół 4, lewo 8), dla `terrain` rogi z drugim terenem (lewy górny 1, prawy górny 2, prawy dolny 4, lewy dolny 8). `sample_map.png` pokazuje przykładową mapę.
 
-Stan: kafelki są sprawdzone testami. Przebieg animacji i wariantów sprawdzono tylko z atrapą modelu, bez karty graficznej; jakość prawdziwych wyników i zużycie VRAM trzeba potwierdzić (testy 9 i 10 w `--run-tests`).
+Stan: kafelki są sprawdzone testami. FLUX.2 klein 4B (Q4) i FastWan 2.2 5B sprawdzono na procesorze, uruchamiając `sd-cli` osobno, a klatki wideo wycięła i złożyła aplikacja.
+- Skiny i poziomy ulepszeń: styl i kształt obiektu się trzymają, ale model potrafi pominąć część opisu.
+- Widoki z innych stron (`directions_*`): w próbie widok z tyłu wyszedł prawie taki sam jak z przodu, więc na razie na nich nie polegaj.
+- Animacja chodu: ruch jest wyraźny, ale w próbie postać nie zmieniała nogi prowadzącej.
+- Niesprawdzone: czas i zużycie VRAM na karcie graficznej oraz zwykły Wan 2.2 (testy 9 i 10 w `--run-tests`).
 
 ## Modele 3D
 `generate_model_3d` robi siatkę 3D (GLB + OBJ z wypaloną teksturą `texture_res`, domyślnie 1024; `0` = kolory wierzchołków) z opisu tekstowego albo z istniejącego zasobu (`asset_id`). Pod spodem: FLUX generuje obiekt na białym tle, aplikacja wycina tło (i neutralne cienie), TripoSR (licencja MIT) buduje siatkę, a potem następuje redukcja trójkątów (domyślnie 20 000).
