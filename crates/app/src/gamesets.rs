@@ -118,6 +118,21 @@ fn variant_prompt(v: &str, transparent: bool) -> String {
     )
 }
 
+/// Sam krótki opis ("walking in place") daje postać, która stoi (sprawdzone na FastWan 2.2), więc chód i bieg opisujemy dokładniej.
+fn motion_prompt(motion: &str) -> String {
+    let m = motion.trim().trim_end_matches('.');
+    let has = |w: &str| m.to_lowercase().split(|c: char| !c.is_alphanumeric()).any(|x| x == w);
+    let detail = if ["walk", "walks", "walking", "march", "marching"].iter().any(|w| has(w)) {
+        "Like in a side-scrolling game: legs lift and step alternately in big steps, knees bend, arms swing, body bobs up and down"
+    } else if ["run", "runs", "running", "sprint", "sprinting"].iter().any(|w| has(w)) {
+        "Like in a side-scrolling game: legs run fast and alternately with long strides, knees lift high, arms pump, body leans forward and bounces"
+    } else {
+        return m.into();
+    };
+    // własny dokładny opis użytkownika ma pierwszeństwo
+    if has("legs") || has("knees") { m.into() } else { format!("{m}. {detail}") }
+}
+
 fn preset_variants(name: &str) -> Result<Vec<String>, String> {
     let view = |v: &str| format!("the same object seen from another side: {v}, same pose and scale");
     Ok(match name {
@@ -249,7 +264,7 @@ impl Core {
             sample_args,
             prompt: format!(
                 "{}. {}. The whole subject stays in the center of the frame and fully visible. Static locked camera, no zoom. Plain flat solid {key_name} background that never changes, no shadow, no floor.",
-                src.prompt.trim_end_matches('.'), req.motion.trim().trim_end_matches('.')
+                src.prompt.trim_end_matches('.'), motion_prompt(&req.motion)
             ),
             negative: WAN_NEGATIVE.into(),
             width: VIDEO_SIDE,
@@ -302,8 +317,8 @@ impl Core {
         };
         let frames = sprites::crop_together(&cut, Some(side)).ok_or("po wycięciu tła klatki są puste; spróbuj innego seeda")?;
         let motion = sprites::motion(&frames);
-        if motion < 1.5 {
-            warnings.push("postać prawie się nie rusza; opisz ruch dokładniej, zmień seed albo ustaw loop=false".into());
+        if motion < 6.0 {
+            warnings.push("postać rusza się bardzo mało; jeśli to nie miał być spokojny ruch, opisz dokładnie, co robią nogi, ręce i tułów, albo zmień seed".into());
         }
 
         let frames_dir = dir.join("frames");
@@ -497,6 +512,14 @@ mod tests {
 
     fn mi(kind: &str, name: &str) -> ModelInfo {
         ModelInfo { name: name.into(), path: format!("{name}.gguf"), kind: kind.into(), size_mb: 1 }
+    }
+
+    #[test]
+    fn short_walk_and_run_are_described_in_detail() {
+        assert!(motion_prompt("walking in place, side view.").starts_with("walking in place, side view. Like in"));
+        assert!(motion_prompt("Running").contains("legs run fast"));
+        assert_eq!(motion_prompt("idle breathing"), "idle breathing");
+        assert_eq!(motion_prompt("walking, legs dragging"), "walking, legs dragging");
     }
 
     #[test]

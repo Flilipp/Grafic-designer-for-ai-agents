@@ -93,7 +93,7 @@ pub fn pick_frames(total: usize, want: usize, looped: bool) -> Vec<usize> {
 }
 
 /// Najlepsze miejsce na pętlę: (początek, koniec), gdzie klatka `koniec` wygląda jak `początek`, a pomiędzy jest ruch.
-/// Podanie modelowi tej samej klatki na początek i koniec daje postać, która stoi, dlatego pętlę szukamy w gotowym wideo.
+/// Nie wymuszamy na modelu powrotu do pierwszej klatki, bo po niej zmienia się kolorystyka i szew byłby widoczny.
 /// Pierwsze klatki pomijamy: model zmienia w nich kolory i rozmywa szczegóły.
 pub fn find_loop(frames: &[RgbaImage], min_len: usize) -> Option<(usize, usize)> {
     let small: Vec<Vec<f32>> = frames
