@@ -254,7 +254,7 @@ fn animation(core: &Core) -> TestResult {
         if d > 90.0 { image::Rgba([0; 4]) } else { let l = 1.0 - d / 140.0; image::Rgba([(230.0 * l) as u8, (120.0 * l) as u8, (30.0 * l) as u8, 255]) }
     });
     let res = synthetic(core, "selftest-ball", ball.into(), None, "an orange rubber ball").and_then(|id| {
-        core.generate_animation(AnimationRequest { asset_id: Some(id), motion: "bouncing up and down in place".into(), frames: Some(4), video_frames: Some(17), seed: Some(5), tags: vec!["selftest-sets".into()], ..Default::default() })
+        core.generate_animation(AnimationRequest { asset_id: Some(id), motion: "bouncing up and down in place".into(), method: Some("video".into()), frames: Some(4), video_frames: Some(17), seed: Some(5), tags: vec!["selftest-sets".into()], ..Default::default() })
     });
     match res {
         Err(e) => r(n, Status::Fail, e),

@@ -54,6 +54,10 @@ struct Viewer {
 struct SetsForm {
     source: String,
     motion: String,
+    /// 0 = automatycznie, 1 = pozy, 2 = wideo
+    method: usize,
+    poses: String,
+    keep: String,
     frames: u32,
     fps: f32,
     looped: bool,
@@ -75,7 +79,7 @@ struct SetsForm {
 impl Default for SetsForm {
     fn default() -> Self {
         SetsForm {
-            source: String::new(), motion: "walking in place, side view".into(), frames: 8, fps: 10.0, looped: true, frame_size: 256,
+            source: String::new(), motion: "walking in place, side view".into(), method: 0, poses: String::new(), keep: String::new(), frames: 8, fps: 10.0, looped: true, frame_size: 256,
             preset: String::new(), variants: String::new(), kind: "path".into(), ground: "short green grass".into(), over: "dry dirt".into(),
             tile_size: 128, path_width: 0.5, roughness: 0.5, status: String::new(), shown: vec![], rx: None,
         }
@@ -375,17 +379,25 @@ impl GuiApp {
                 ui.label("rozmiar klatki (px)");
                 ui.add(egui::DragValue::new(&mut self.sets.frame_size).range(16..=1024));
                 ui.checkbox(&mut self.sets.looped, "pętla");
-                if ui.add_enabled(!busy && picked && self.cache.animation && !self.sets.motion.trim().is_empty(), egui::Button::new("Zrób animację")).clicked() {
+                let names = ["automatycznie", "z póz (FLUX.2 klein)", "z wideo (Wan 2.2)"];
+                egui::ComboBox::from_id_salt("set_method").selected_text(names[self.sets.method]).show_index(ui, &mut self.sets.method, names.len(), |i| names[i]);
+                if ui.add_enabled(!busy && picked && (self.cache.animation || self.cache.variants) && !(self.sets.motion.trim().is_empty() && self.sets.poses.trim().is_empty()), egui::Button::new("Zrób animację")).clicked() {
                     let s = &self.sets;
-                    let req = AnimationRequest { asset_id: Some(s.source.clone()), motion: s.motion.clone(), frames: Some(s.frames), fps: Some(s.fps), looped: Some(s.looped), frame_size: Some(s.frame_size), ..Default::default() };
+                    let req = AnimationRequest { asset_id: Some(s.source.clone()), motion: s.motion.clone(), frames: Some(s.frames), fps: Some(s.fps), looped: Some(s.looped), method: Some(["auto", "poses", "video"][s.method].into()), poses: s.poses.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(), keep: Some(s.keep.clone()), frame_size: Some(s.frame_size), ..Default::default() };
                     self.run_set(ctx, move |c| {
                         let r = c.generate_animation(req)?;
                         Ok((with_warnings(format!("Zapisano: {}", r.preview), &r.warnings), vec![r.asset.sprites["gif"].clone(), r.preview]))
                     });
                 }
             });
-            if !self.cache.animation {
-                ui.colored_label(egui::Color32::YELLOW, "Brak modelu wideo: uruchom fetch-game-models.ps1");
+            ui.label("własne pozy po angielsku, każda klatka w osobnym wierszu (chód i bieg mają gotowe)");
+            ui.add(egui::TextEdit::multiline(&mut self.sets.poses).desired_rows(2).hint_text("raising the sword high above the head"));
+            ui.horizontal(|ui| {
+                ui.label("zachowaj szczegóły (po angielsku)");
+                ui.add(egui::TextEdit::singleline(&mut self.sets.keep).desired_width(320.0).hint_text("bare feet on both legs"));
+            });
+            if !self.cache.animation && !self.cache.variants {
+                ui.colored_label(egui::Color32::YELLOW, "Brak modelu do animacji: uruchom fetch-game-models.ps1");
             }
 
             ui.separator();

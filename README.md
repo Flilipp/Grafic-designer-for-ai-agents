@@ -59,11 +59,11 @@ powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           
 ```
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
 
-**Animacja (`generate_animation`).** Obiekt trafia na jednolite tło w kolorze, którego sam nie ma, Wan 2.2 TI2V 5B robi z niego krótkie wideo, a aplikacja wybiera klatki, wycina tło i kadruje wszystkie klatki tak samo, żeby postać nie skakała. Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`.
-- `loop` (domyślnie włączone) szuka w wideo miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
-- Cień na jednolitym tle jest wycinany razem z tłem. Kolory klatek są dopasowywane do obrazu źródłowego.
-- Opisuj jeden prosty ruch, po angielsku. Chód i bieg program sam opisuje dokładniej; przy innych ruchach napisz, co robią nogi, ręce i tułów, bo po krótkim opisie postać potrafi stać. Gdy postać stoi albo tło się zmieniło, odpowiedź ma ostrzeżenie w `warnings`: zmień `seed` lub opis.
-- Model wideo potrafi zmienić drobne szczegóły postaci między klatkami, więc klatki warto obejrzeć przed użyciem.
+**Animacja (`generate_animation`).** Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`, a wszystkie klatki mają ten sam kadr. Są dwie metody (`method`, domyślnie `auto`):
+- `poses`: FLUX.2 klein rysuje każdą klatkę jako nową pozę tej samej postaci. Najlepiej trzyma wygląd i nie wymaga modelu wideo. Chód i bieg mają gotowe 4 pozy jednego kroku, powtarzane w pętli. Model nie odróżnia lewej nogi od prawej. Dla innych ruchów, np. ataku, podaj listę `poses`: po angielsku, jedna poza na klatkę, z opisem rąk, nóg i tułowia. Gdy model zmienia szczegół (w próbie dorysował but bosemu goblinowi), wpisz go w `keep`, np. `bare feet on both legs`.
+- `video`: Wan 2.2 TI2V 5B robi krótkie wideo na jednolitym tle, a aplikacja wybiera klatki i wycina tło razem z cieniem. Pasuje do płynnych ruchów i efektów. Wygląd postaci trochę się zmienia; kolory są dopasowywane do obrazu źródłowego.
+- `loop` (domyślnie włączone) w metodzie `video` szuka miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
+- `auto` wybiera pozy dla chodu, biegu i własnej listy `poses`, a wideo dla reszty.
 
 **Warianty (`generate_variants`).** FLUX.2 klein dostaje obraz z biblioteki jako wzorzec i rysuje ten sam obiekt w nowej wersji. Gotowe listy: `upgrade_levels`, `directions_4`, `directions_8`; można też podać własne opisy. To samo daje `generate_asset` z referencją `mode: "subject"`. Dodanie tego modelu nie zmienia modelu domyślnego.
 

@@ -1,5 +1,5 @@
 //! Zestawy grafik do gier: animacja klatkowa, warianty tego samego obiektu, kafelki map.
-use crate::core::{attempts_or, Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
+use crate::core::{attempts_or, is_flux2_klein, Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
 use crate::{quality, sprites, tiles};
 use common::*;
 use image::RgbaImage;
@@ -17,6 +17,12 @@ pub struct AnimationRequest {
     pub prompt: Option<String>,
     /// ruch, np. "walking in place, side view"
     pub motion: String,
+    /// "poses" (FLUX.2 klein rysuje kolejne pozy), "video" (Wan 2.2) albo "auto": pozy dla chodu, biegu i własnej listy `poses`
+    pub method: Option<String>,
+    /// własne pozy po angielsku, po jednej na klatkę (2..16), np. dla ataku
+    pub poses: Vec<String>,
+    /// metoda poses: szczegóły po angielsku, które model ma zachować w każdej klatce, np. "bare feet on both legs"
+    pub keep: Option<String>,
     /// klatki w gotowej animacji (2..64, domyślnie 8)
     pub frames: Option<u32>,
     /// szybkość odtwarzania (1..60, domyślnie 10)
@@ -94,6 +100,8 @@ pub struct TilesetRequest {
 const WAN_NEGATIVE: &str = "色调艳丽，过曝，静态，细节模糊不清，字幕，风格，作品，画作，画面，静止，整体发灰，最差质量，低质量，JPEG压缩残留，丑陋的，残缺的，多余的手指，画得不好的手部，画得不好的脸部，畸形的，毁容的，形态畸形的肢体，手指融合，静止不动的画面，杂乱的背景，三条腿，背景人很多，倒着走";
 
 const VIDEO_SIDE: u32 = 640;
+/// Bok obrazu jednej pozy.
+const POSE_SIDE: u32 = 512;
 
 /// Model Wan 2.2 TI2V 5B (także FastWan): argumenty plików i próbkowania, domyślne kroki i cfg.
 fn wan_args(m: &ModelInfo, all: &[ModelInfo]) -> Result<(Vec<String>, Vec<String>, u32, f32), String> {
@@ -135,6 +143,73 @@ fn motion_prompt(motion: &str) -> String {
     };
     // własny dokładny opis użytkownika ma pierwszeństwo
     if has("legs") || has("knees") { m.into() } else { format!("{m}. {detail}") }
+}
+
+/// Pozy jednego kroku. Nogi postaci w grze są prawie takie same, a model nie odróżnia lewej od prawej,
+/// więc jeden krok powtarzany w pętli wygląda jak chód na zmianę obiema nogami.
+fn preset_poses(motion: &str) -> Option<Vec<String>> {
+    let m = motion.to_lowercase();
+    let has = |list: &[&str]| m.split(|c: char| !c.is_alphanumeric()).any(|w| list.contains(&w));
+    let (verb, poses) = if has(&["walk", "walks", "walking", "march", "marching"]) {
+        ("walking forward", [
+            "a wide stride, the front leg is stretched forward with the heel touching the ground and the back leg is stretched backward on its toes",
+            "the body is lowered, both knees are strongly bent, the front foot is flat on the ground and carries the weight, the back foot is lifting its heel off the ground",
+            "standing straight on one leg, the other knee is lifted high in front of the body with the foot off the ground",
+            "the body is raised high on the toes of the back leg, the other leg swings forward with a bent knee, its foot is in the air in front of the body",
+        ])
+    } else if has(&["run", "runs", "running", "sprint", "sprinting"]) {
+        ("running fast forward, the body leans forward", [
+            "a very long stride in the air, both feet are off the ground, the front leg is stretched forward and the back leg is stretched backward",
+            "landing on the front foot with a strongly bent knee, the other foot is kicked up high behind the body",
+            "standing on one bent leg, the other knee is passing forward next to it with the foot lifted off the ground",
+            "pushing off the ground with the toes of the back leg, the front knee is lifted very high",
+        ])
+    } else {
+        return None;
+    };
+    Some(poses.map(|p| format!("{verb}, {p}")).to_vec())
+}
+
+fn pose_prompt(pose: &str, keep: Option<&str>) -> String {
+    let keep = keep.map(|k| k.trim().trim_end_matches('.')).filter(|k| !k.is_empty()).map(|k| format!(" The character always has {k}.")).unwrap_or_default();
+    format!(
+        "Change the pose of the character from the reference image. New pose: {}. Keep the same character, face, clothes, colors, camera angle, facing direction, art style and size.{keep} Single character, isolated on a plain white background, no shadow, no floor.",
+        pose.trim().trim_end_matches('.')
+    )
+}
+
+struct SavedFrames {
+    width: u32,
+    height: u32,
+    columns: u32,
+    sheet: String,
+    first: String,
+    thumb: String,
+    sprites: std::collections::BTreeMap<String, String>,
+}
+
+/// Klatki, arkusz, opis JSON, GIF i miniatura w folderze zasobu.
+fn save_frames(dir: &Path, frames: &[RgbaImage], fps: f32, looped: bool) -> Result<SavedFrames, String> {
+    let frames_dir = dir.join("frames");
+    std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
+    for (i, f) in frames.iter().enumerate() {
+        f.save(frames_dir.join(format!("frame_{i:03}.png"))).map_err(|e| e.to_string())?;
+    }
+    let (width, height) = frames[0].dimensions();
+    let columns = sprites::columns(frames.len());
+    let (sheet, json, gif, thumb) = (dir.join("sheet.png"), dir.join("sheet.json"), dir.join("preview.gif"), dir.join("thumb.png"));
+    sprites::sheet(frames, columns).save(&sheet).map_err(|e| e.to_string())?;
+    let info = sprites::sheet_json(frames.len(), width, height, columns, fps, looped);
+    std::fs::write(&json, serde_json::to_string_pretty(&info).unwrap()).map_err(|e| e.to_string())?;
+    sprites::write_gif(&gif, frames, fps)?;
+    image::DynamicImage::ImageRgba8(frames[0].clone()).thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
+    Ok(SavedFrames {
+        width, height, columns,
+        first: text(&frames_dir.join("frame_000.png")),
+        thumb: text(&thumb),
+        sprites: [("sheet", &sheet), ("json", &json), ("gif", &gif), ("frames", &frames_dir)].map(|(k, p)| (k.to_string(), text(p))).into(),
+        sheet: text(&sheet),
+    })
 }
 
 /// Spokojny ruch z natury zmienia niewiele, więc nie jest wadą.
@@ -221,8 +296,135 @@ impl Core {
     }
 
     /// Obraz postaci + opis ruchu -> klatki PNG bez tła, arkusz, JSON i GIF.
+    fn klein_ready(&self) -> bool {
+        self.hw.sd_exe(&self.cfg.bin_dir).is_some() && self.list_models().iter().any(|m| m.kind == "checkpoint" && is_flux2_klein(&m.name))
+    }
+
+    /// Animacja z póz (FLUX.2 klein) albo z wideo (Wan 2.2).
+    pub fn generate_animation(&self, req: AnimationRequest) -> Result<SetReply, String> {
+        if req.motion.trim().is_empty() && req.poses.is_empty() {
+            return Err("podaj ruch (motion), np. 'walking in place, side view'".into());
+        }
+        let poses = if req.poses.is_empty() { preset_poses(&req.motion) } else { Some(req.poses.clone()) };
+        match req.method.as_deref().unwrap_or("auto") {
+            "video" => self.animate_video(req),
+            "poses" => self.animate_poses(req, poses.ok_or("dla tego ruchu nie ma gotowych póz; podaj listę `poses` (po angielsku, jedna poza na klatkę)")?),
+            "auto" => match poses {
+                Some(p) if self.klein_ready() || !req.poses.is_empty() => self.animate_poses(req, p),
+                _ if !self.animation_ready() && self.klein_ready() => Err("brak modelu wideo, a dla tego ruchu nie ma gotowych póz; podaj listę `poses` (po angielsku, jedna poza na klatkę)".into()),
+                _ => self.animate_video(req),
+            },
+            o => Err(format!("nieznany method '{o}' (auto|poses|video)")),
+        }
+    }
+
+    /// Obraz postaci do animacji: z biblioteki albo nowy z opisu.
+    fn animation_source(&self, req: &AnimationRequest, warnings: &mut Vec<String>) -> Result<Asset, String> {
+        match (&req.asset_id, &req.prompt) {
+            (Some(id), _) => self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'")),
+            (None, Some(p)) if !p.trim().is_empty() => {
+                let r = self.generate(GenRequest {
+                    prompt: format!("{p}, full body, single character, centered"),
+                    width: Some(768), height: Some(768), transparent: Some(true), seed: req.seed, tags: req.tags.clone(), ..Default::default()
+                })?;
+                warnings.extend(r.warnings);
+                Ok(r.asset)
+            }
+            _ => Err("podaj asset_id albo prompt".into()),
+        }
+    }
+
+    /// Każda klatka to osobny obraz tej samej postaci w nowej pozie. Nieudana poza jest ponawiana osobno.
+    fn animate_poses(&self, req: AnimationRequest, poses: Vec<String>) -> Result<SetReply, String> {
+        let attempts = attempts_or(req.attempts, req.seed)?;
+        let (fps, side, looped) = (req.fps.unwrap_or(8.0), req.frame_size.unwrap_or(256), req.looped.unwrap_or(true));
+        if !(2..=16).contains(&poses.len()) || !(1.0..=60.0).contains(&fps) || !(16..=1024).contains(&side) {
+            return Err("poses: 2..16, fps: 1..60, frame_size: 16..1024".into());
+        }
+        if !self.klein_ready() {
+            return Err("animacja z póz wymaga modelu FLUX.2 klein (uruchom fetch-game-models.ps1)".into());
+        }
+        let mut warnings = Vec::new();
+        if req.frames.is_some_and(|f| f as usize != poses.len()) {
+            warnings.push(format!("animacja z póz ma tyle klatek, ile póz: {}", poses.len()));
+        }
+        let src = self.animation_source(&req, &mut warnings)?;
+        let (id, mut guard) = self.new_set_dir("anim")?;
+        let dir = guard.0.clone();
+        let obj = self.object_of(&src, &dir)?;
+        // margines: w szerokim kroku albo zamachu postać zajmuje więcej miejsca
+        let start = sprites::start_frame(&obj, POSE_SIDE, POSE_SIDE, [255; 3], 0.75).ok_or("obraz startowy jest pusty")?;
+        let start_path = dir.join("start.png");
+        start.save(&start_path).map_err(|e| e.to_string())?;
+
+        let seed = req.seed.filter(|s| *s >= 0).unwrap_or(src.seed.max(0));
+        let mut frames: Vec<RgbaImage> = Vec::new();
+        let (mut secs, mut issues, mut tries, mut last) = (0.0, Vec::new(), 1, None);
+        for (n, pose) in poses.iter().enumerate() {
+            let check = |_: &Asset, img: &RgbaImage| quality::check_pose(&obj, frames.last(), img);
+            let r = self.generate_checked(GenRequest {
+                prompt: pose_prompt(pose, req.keep.as_deref()),
+                width: Some(POSE_SIDE),
+                height: Some(POSE_SIDE),
+                seed: Some(seed),
+                model: req.model.clone(),
+                steps: req.steps,
+                cfg: req.cfg,
+                transparent: Some(true),
+                references: vec![RefImage { path: text(&start_path), mode: "subject".into(), strength: 1.0 }],
+                tags: req.tags.clone(),
+                parent_id: Some(src.id.clone()),
+                ..Default::default()
+            }, attempts, check, |_, _| ())?;
+            let img = image::open(&r.asset.image_path).map(|i| i.to_rgba8()).map_err(|e| e.to_string());
+            // klatka trafia do zestawu, osobny zasób nie jest potrzebny
+            let _ = self.delete_asset(&r.asset.id);
+            if !r.asset.transparent {
+                return Err(format!("klatka {}: nie udało się wyciąć tła", n + 1));
+            }
+            frames.push(img?);
+            secs += r.secs;
+            if let Some(q) = &r.asset.quality {
+                tries = tries.max(q.attempts);
+                issues.extend(q.issues.iter().map(|i| format!("klatka {}: {i}", n + 1)));
+            }
+            last = Some(r.asset);
+        }
+        let frames = sprites::crop_together(&frames, Some(side)).ok_or("klatki są puste")?;
+        let files = save_frames(&dir, &frames, fps, looped)?;
+        let last = last.ok_or("brak klatek")?;
+        warnings.extend(issues.iter().map(|i| format!("kontrola jakości: {i}")));
+        let asset = Asset {
+            id,
+            created: now().as_secs(),
+            prompt: format!("{} | {}", src.prompt, req.motion),
+            mode: "animation".into(),
+            style: src.style.clone(),
+            seed,
+            width: files.width,
+            height: files.height,
+            image_path: files.first,
+            thumb_path: files.thumb,
+            sprites: files.sprites,
+            transparent: true,
+            source_path: None,
+            tags: req.tags,
+            parent_id: Some(src.id),
+            refs: vec![],
+            quality: Some(quality::Quality { passed: issues.is_empty(), attempt: 1, attempts: tries, issues }),
+            ..last
+        };
+        self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
+        guard.1 = true;
+        Ok(SetReply {
+            asset, secs, warnings,
+            details: serde_json::json!({"method": "poses", "frames": frames.len(), "frame_width": files.width, "frame_height": files.height, "columns": files.columns, "fps": fps, "loop": looped, "motion": sprites::motion(&frames), "poses": poses}),
+            preview: files.sheet,
+        })
+    }
+
     /// Nieudana animacja jest robiona ponownie z innym seedem, zostaje najlepsza próba.
-    pub fn generate_animation(&self, mut req: AnimationRequest) -> Result<SetReply, String> {
+    fn animate_video(&self, mut req: AnimationRequest) -> Result<SetReply, String> {
         let attempts = attempts_or(req.attempts, req.seed)?;
         let base = req.seed.filter(|s| *s >= 0).unwrap_or_else(|| now().subsec_nanos() as i64);
         let mut secs = 0.0;
@@ -268,18 +470,7 @@ impl Core {
         let (steps, cfg) = (req.steps.unwrap_or(steps).clamp(1, 100), req.cfg.unwrap_or(cfg).clamp(1.0, 30.0));
 
         let mut warnings = Vec::new();
-        let src = match (&req.asset_id, &req.prompt) {
-            (Some(id), _) => self.get_asset(id).ok_or_else(|| format!("nie ma zasobu '{id}'"))?,
-            (None, Some(p)) if !p.trim().is_empty() => {
-                let r = self.generate(GenRequest {
-                    prompt: format!("{p}, full body, single character, centered"),
-                    width: Some(768), height: Some(768), transparent: Some(true), seed: req.seed, tags: req.tags.clone(), ..Default::default()
-                })?;
-                warnings.extend(r.warnings);
-                r.asset
-            }
-            _ => return Err("podaj asset_id albo prompt".into()),
-        };
+        let src = self.animation_source(&req, &mut warnings)?;
 
         let (id, mut guard) = self.new_set_dir("anim")?;
         let dir = guard.0.clone();
@@ -363,21 +554,7 @@ impl Core {
             verdict = verdict.join(v);
         }
 
-        let frames_dir = dir.join("frames");
-        std::fs::create_dir_all(&frames_dir).map_err(|e| e.to_string())?;
-        for (i, f) in frames.iter().enumerate() {
-            f.save(frames_dir.join(format!("frame_{i:03}.png"))).map_err(|e| e.to_string())?;
-        }
-        let (w, h) = frames[0].dimensions();
-        let cols = sprites::columns(frames.len());
-        let (sheet_path, json_path, gif_path) = (dir.join("sheet.png"), dir.join("sheet.json"), dir.join("preview.gif"));
-        let sheet = sprites::sheet(&frames, cols);
-        sheet.save(&sheet_path).map_err(|e| e.to_string())?;
-        let info = sprites::sheet_json(frames.len(), w, h, cols, fps, looped);
-        std::fs::write(&json_path, serde_json::to_string_pretty(&info).unwrap()).map_err(|e| e.to_string())?;
-        sprites::write_gif(&gif_path, &frames, fps)?;
-        let thumb = dir.join("thumb.png");
-        image::DynamicImage::ImageRgba8(frames[0].clone()).thumbnail(256, 256).save(&thumb).map_err(|e| e.to_string())?;
+        let files = save_frames(&dir, &frames, fps, looped)?;
         let _ = std::fs::remove_dir_all(&raw);
 
         let asset = Asset {
@@ -389,15 +566,15 @@ impl Core {
             mode: "animation".into(),
             model: model.name,
             seed,
-            width: w,
-            height: h,
+            width: files.width,
+            height: files.height,
             steps,
             cfg,
-            image_path: text(&frames_dir.join("frame_000.png")),
-            thumb_path: text(&thumb),
+            image_path: files.first,
+            thumb_path: files.thumb,
             pbr: Default::default(),
             mesh: Default::default(),
-            sprites: [("sheet", &sheet_path), ("json", &json_path), ("gif", &gif_path), ("frames", &frames_dir)].map(|(k, p)| (k.to_string(), text(p))).into(),
+            sprites: files.sprites,
             transparent: true,
             source_path: None,
             tags: req.tags,
@@ -409,8 +586,8 @@ impl Core {
         guard.1 = true;
         let reply = SetReply {
             asset, secs, warnings,
-            details: serde_json::json!({"frames": frames.len(), "frame_width": w, "frame_height": h, "columns": cols, "fps": fps, "loop": looped, "cutout": method, "motion": motion, "video_range": [from, to]}),
-            preview: text(&sheet_path),
+            details: serde_json::json!({"method": "video", "frames": frames.len(), "frame_width": files.width, "frame_height": files.height, "columns": files.columns, "fps": fps, "loop": looped, "cutout": method, "motion": motion, "video_range": [from, to]}),
+            preview: files.sheet,
         };
         Ok((reply, verdict))
     }
@@ -582,6 +759,18 @@ mod tests {
         assert!(motion_prompt("Running").contains("legs run fast"));
         assert_eq!(motion_prompt("idle breathing"), "idle breathing");
         assert_eq!(motion_prompt("walking, legs dragging"), "walking, legs dragging");
+    }
+
+    #[test]
+    fn walk_and_run_have_ready_poses() {
+        let walk = preset_poses("walking in place, side view").unwrap();
+        assert_eq!(walk.len(), 4);
+        assert!(walk.iter().all(|p| p.starts_with("walking forward, ")));
+        assert_ne!(walk, preset_poses("Running!").unwrap());
+        assert!(preset_poses("swinging a sword").is_none());
+        assert!(pose_prompt("x", Some("bare feet.")).contains("size. The character always has bare feet. Single"));
+        // "background" w poleceniu: aplikacja nie dopisuje go drugi raz
+        assert!(pose_prompt("jumping.", None).contains("New pose: jumping. Keep") && pose_prompt("x", Some(" ")).contains("size. Single") && pose_prompt("x", None).contains("background"));
     }
 
     #[test]
