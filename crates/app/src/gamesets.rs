@@ -169,6 +169,14 @@ fn preset_poses(motion: &str) -> Option<Vec<String>> {
             "standing on one bent leg, the other knee is passing forward next to it with the foot lifted off the ground",
             "pushing off the ground with the toes of the back leg, the front knee is lifted very high",
         ])
+    } else if has(&["attack", "attacks", "attacking", "swing", "swings", "swinging", "strike", "strikes", "striking", "slash", "slashing", "chop", "chopping"]) {
+        // opis użytkownika nazywa broń; samo "weapon" kończyło się wymyślonym mieczem
+        (motion.trim().trim_end_matches('.'), vec![
+            SOURCE_POSE,
+            "winding up: both hands hold it raised high above the head, the body leans back, the weight is on the back leg",
+            "striking: both arms are stretched out forward and hold it in front of the body, the body leans far forward, the front knee is bent",
+            "the end of the strike: both hands hold it low, its tip touches the ground in front of the feet, the body is bent forward, both knees are bent",
+        ])
     } else {
         return None;
     };
@@ -777,7 +785,9 @@ mod tests {
         assert_eq!((walk.len(), walk.iter().filter(|p| *p == SOURCE_POSE).count()), (6, 2));
         assert!(walk.iter().all(|p| p == SOURCE_POSE || p.starts_with("walking forward, ")));
         assert_ne!(walk, preset_poses("Running!").unwrap());
-        assert!(preset_poses("swinging a sword").is_none());
+        let attack = preset_poses("swinging a wooden club").unwrap();
+        assert!(attack[0] == SOURCE_POSE && attack[1..].iter().all(|p| p.starts_with("swinging a wooden club, ")));
+        assert!(preset_poses("casting a spell").is_none());
         assert!(pose_prompt("x", Some("bare feet.")).contains("size. The character always has bare feet. Single"));
         // "background" w poleceniu: aplikacja nie dopisuje go drugi raz
         assert!(pose_prompt("jumping.", None).contains("New pose: jumping. Keep") && pose_prompt("x", Some(" ")).contains("size. Single") && pose_prompt("x", None).contains("background"));
