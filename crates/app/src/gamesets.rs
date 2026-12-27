@@ -19,7 +19,7 @@ pub struct AnimationRequest {
     pub motion: String,
     /// "poses" (FLUX.2 klein rysuje kolejne pozy), "video" (Wan 2.2) albo "auto": pozy dla chodu, biegu i własnej listy `poses`
     pub method: Option<String>,
-    /// własne pozy po angielsku, po jednej na klatkę (2..16), np. dla ataku
+    /// własne pozy po angielsku, po jednej na klatkę (2..16), np. dla ataku; "@source" = obraz źródłowy bez zmian
     pub poses: Vec<String>,
     /// metoda poses: szczegóły po angielsku, które model ma zachować w każdej klatce, np. "bare feet on both legs"
     pub keep: Option<String>,
@@ -145,20 +145,25 @@ fn motion_prompt(motion: &str) -> String {
     if has("legs") || has("knees") { m.into() } else { format!("{m}. {detail}") }
 }
 
-/// Pozy jednego kroku. Nogi postaci w grze są prawie takie same, a model nie odróżnia lewej od prawej,
-/// więc jeden krok powtarzany w pętli wygląda jak chód na zmianę obiema nogami.
+/// Klatka z obrazem źródłowym bez zmian: naturalna poza pośrednia, w której nogi się mijają.
+const SOURCE_POSE: &str = "@source";
+
+/// Gotowe pozy pełnego kroku. Model nie rozumie poleceń "lewa/prawa noga", ale w próbie na FLUX.2 klein
+/// te opisy wysuwały do przodu raz jedną, raz drugą nogę, a między nimi pasuje obraz źródłowy.
 fn preset_poses(motion: &str) -> Option<Vec<String>> {
     let m = motion.to_lowercase();
     let has = |list: &[&str]| m.split(|c: char| !c.is_alphanumeric()).any(|w| list.contains(&w));
     let (verb, poses) = if has(&["walk", "walks", "walking", "march", "marching"]) {
-        ("walking forward", [
+        ("walking forward", vec![
             "a wide stride, the front leg is stretched forward with the heel touching the ground and the back leg is stretched backward on its toes",
-            "the body is lowered, both knees are strongly bent, the front foot is flat on the ground and carries the weight, the back foot is lifting its heel off the ground",
-            "standing straight on one leg, the other knee is lifted high in front of the body with the foot off the ground",
+            SOURCE_POSE,
             "the body is raised high on the toes of the back leg, the other leg swings forward with a bent knee, its foot is in the air in front of the body",
+            "standing straight on one leg, the other knee is lifted high in front of the body with the foot off the ground",
+            SOURCE_POSE,
+            "the body is lowered, both knees are strongly bent, the front foot is flat on the ground and carries the weight, the back foot is lifting its heel off the ground",
         ])
     } else if has(&["run", "runs", "running", "sprint", "sprinting"]) {
-        ("running fast forward, the body leans forward", [
+        ("running fast forward, the body leans forward", vec![
             "a very long stride in the air, both feet are off the ground, the front leg is stretched forward and the back leg is stretched backward",
             "landing on the front foot with a strongly bent knee, the other foot is kicked up high behind the body",
             "standing on one bent leg, the other knee is passing forward next to it with the foot lifted off the ground",
@@ -167,7 +172,7 @@ fn preset_poses(motion: &str) -> Option<Vec<String>> {
     } else {
         return None;
     };
-    Some(poses.map(|p| format!("{verb}, {p}")).to_vec())
+    Some(poses.into_iter().map(|p| if p == SOURCE_POSE { p.to_string() } else { format!("{verb}, {p}") }).collect())
 }
 
 fn pose_prompt(pose: &str, keep: Option<&str>) -> String {
@@ -353,7 +358,8 @@ impl Core {
         let dir = guard.0.clone();
         let obj = self.object_of(&src, &dir)?;
         // margines: w szerokim kroku albo zamachu postać zajmuje więcej miejsca
-        let start = sprites::start_frame(&obj, POSE_SIDE, POSE_SIDE, [255; 3], 0.75).ok_or("obraz startowy jest pusty")?;
+        let standing = sprites::place(&obj, POSE_SIDE, POSE_SIDE, 0.75).ok_or("obraz startowy jest pusty")?;
+        let start = sprites::flatten(&standing, [255; 3]);
         let start_path = dir.join("start.png");
         start.save(&start_path).map_err(|e| e.to_string())?;
 
@@ -361,6 +367,10 @@ impl Core {
         let mut frames: Vec<RgbaImage> = Vec::new();
         let (mut secs, mut issues, mut tries, mut last) = (0.0, Vec::new(), 1, None);
         for (n, pose) in poses.iter().enumerate() {
+            if pose.trim() == SOURCE_POSE {
+                frames.push(standing.clone());
+                continue;
+            }
             let check = |_: &Asset, img: &RgbaImage| quality::check_pose(&obj, frames.last(), img);
             let r = self.generate_checked(GenRequest {
                 prompt: pose_prompt(pose, req.keep.as_deref()),
@@ -392,7 +402,7 @@ impl Core {
         }
         let frames = sprites::crop_together(&frames, Some(side)).ok_or("klatki są puste")?;
         let files = save_frames(&dir, &frames, fps, looped)?;
-        let last = last.ok_or("brak klatek")?;
+        let last = last.ok_or("lista poses musi zawierać co najmniej jedną pozę inną niż @source")?;
         warnings.extend(issues.iter().map(|i| format!("kontrola jakości: {i}")));
         let asset = Asset {
             id,
@@ -764,8 +774,8 @@ mod tests {
     #[test]
     fn walk_and_run_have_ready_poses() {
         let walk = preset_poses("walking in place, side view").unwrap();
-        assert_eq!(walk.len(), 4);
-        assert!(walk.iter().all(|p| p.starts_with("walking forward, ")));
+        assert_eq!((walk.len(), walk.iter().filter(|p| *p == SOURCE_POSE).count()), (6, 2));
+        assert!(walk.iter().all(|p| p == SOURCE_POSE || p.starts_with("walking forward, ")));
         assert_ne!(walk, preset_poses("Running!").unwrap());
         assert!(preset_poses("swinging a sword").is_none());
         assert!(pose_prompt("x", Some("bare feet.")).contains("size. The character always has bare feet. Single"));

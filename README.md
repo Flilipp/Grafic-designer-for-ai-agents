@@ -60,7 +60,7 @@ powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
 
 **Animacja (`generate_animation`).** Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`, a wszystkie klatki mają ten sam kadr. Są dwie metody (`method`, domyślnie `auto`):
-- `poses`: FLUX.2 klein rysuje każdą klatkę jako nową pozę tej samej postaci. Najlepiej trzyma wygląd i nie wymaga modelu wideo. Chód i bieg mają gotowe 4 pozy jednego kroku, powtarzane w pętli. Model nie odróżnia lewej nogi od prawej. Dla innych ruchów, np. ataku, podaj listę `poses`: po angielsku, jedna poza na klatkę, z opisem rąk, nóg i tułowia. Gdy model zmienia szczegół (w próbie dorysował but bosemu goblinowi), wpisz go w `keep`, np. `bare feet on both legs`.
+- `poses`: FLUX.2 klein rysuje każdą klatkę jako nową pozę tej samej postaci. Najlepiej trzyma wygląd i nie wymaga modelu wideo. Chód ma gotowe 6 klatek pełnego kroku (4 nowe pozy i dwa razy obraz źródłowy), bieg 4 pozy. Model nie rozumie poleceń „lewa noga” i „prawa noga”, więc sprawdź na podglądzie, czy nogi się zmieniają. Dla innych ruchów, np. ataku, podaj listę `poses`: po angielsku, jedna poza na klatkę, z opisem rąk, nóg i tułowia (`@source` wstawia obraz źródłowy bez zmian). Gdy model zmienia szczegół (w próbie dorysował but bosemu goblinowi), wpisz go w `keep`, np. `bare feet on both legs`.
 - `video`: Wan 2.2 TI2V 5B robi krótkie wideo na jednolitym tle, a aplikacja wybiera klatki i wycina tło razem z cieniem. Pasuje do płynnych ruchów i efektów. Wygląd postaci trochę się zmienia; kolory są dopasowywane do obrazu źródłowego.
 - `loop` (domyślnie włączone) w metodzie `video` szuka miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
 - `auto` wybiera pozy dla chodu, biegu i własnej listy `poses`, a wideo dla reszty.
@@ -76,7 +76,8 @@ Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo
 Stan: kafelki są sprawdzone testami. FLUX.2 klein 4B (Q4) i FastWan 2.2 5B sprawdzono na procesorze, uruchamiając `sd-cli` osobno, a klatki wideo wycięła i złożyła aplikacja.
 - Skiny i poziomy ulepszeń: styl i kształt obiektu się trzymają, ale model potrafi pominąć część opisu.
 - Widoki z innych stron (`directions_*`): w próbie widok z tyłu wyszedł prawie taki sam jak z przodu, więc na razie na nich nie polegaj.
-- Animacja chodu: ruch jest wyraźny, ale w próbie postać nie zmieniała nogi prowadzącej.
+- Animacja z póz: w próbie na jednej postaci (goblin, widok z boku) wyszedł pełny krok na zmianę obiema nogami i wygląd zgodny z oryginałem. Ręce się nie ruszały. Biegu i innych postaci nie sprawdzono.
+- Animacja z wideo: ruch jest wyraźny, ale w próbie chodu postać nie zmieniała nogi prowadzącej.
 - Niesprawdzone: czas i zużycie VRAM na karcie graficznej oraz zwykły Wan 2.2 (testy 9 i 10 w `--run-tests`).
 
 ## Modele 3D

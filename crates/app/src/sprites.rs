@@ -75,13 +75,18 @@ pub fn flatten(img: &RgbaImage, bg: [u8; 3]) -> RgbImage {
 
 /// Obiekt wyśrodkowany na tle `key`; zajmuje najwyżej `fill` boku, żeby kończyny nie wychodziły z kadru w ruchu.
 pub fn start_frame(obj: &RgbaImage, w: u32, h: u32, key: [u8; 3], fill: f32) -> Option<RgbImage> {
+    place(obj, w, h, fill).map(|c| flatten(&c, key))
+}
+
+/// Obiekt na środku przezroczystego kadru, dłuższy bok zajmuje `fill` kadru.
+pub fn place(obj: &RgbaImage, w: u32, h: u32, fill: f32) -> Option<RgbaImage> {
     let (x, y, bw, bh) = bbox(obj)?;
     let k = (w as f32 * fill / bw as f32).min(h as f32 * fill / bh as f32);
     let (nw, nh) = (((bw as f32 * k) as u32).max(1), ((bh as f32 * k) as u32).max(1));
     let small = resize_rgba(&imageops::crop_imm(obj, x, y, bw, bh).to_image(), nw, nh);
     let mut canvas = RgbaImage::new(w, h);
     imageops::replace(&mut canvas, &small, ((w - nw) / 2) as i64, ((h - nh) / 2) as i64);
-    Some(flatten(&canvas, key))
+    Some(canvas)
 }
 
 /// Które klatki wideo trafiają do animacji. W pętli ostatnia klatka odcinka to powtórzona pierwsza, więc jej nie bierzemy.
