@@ -1,6 +1,6 @@
 //! Zestawy grafik do gier: animacja klatkowa, warianty tego samego obiektu, kafelki map.
-use crate::core::{Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
-use crate::{sprites, tiles};
+use crate::core::{attempts_or, Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
+use crate::{quality, sprites, tiles};
 use common::*;
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -32,6 +32,8 @@ pub struct AnimationRequest {
     pub cfg: Option<f32>,
     pub seed: Option<i64>,
     pub model: Option<String>,
+    /// 1..5: ile razy ponowić, gdy kontrola jakości wykryje wadę (domyślnie 2, przy podanym seedzie 1)
+    pub attempts: Option<u32>,
     pub tags: Vec<String>,
 }
 
@@ -56,6 +58,8 @@ pub struct VariantsRequest {
     pub seed: Option<i64>,
     pub model: Option<String>,
     pub transparent: Option<bool>,
+    /// jak w `AnimationRequest`
+    pub attempts: Option<u32>,
     pub tags: Vec<String>,
 }
 
@@ -133,6 +137,18 @@ fn motion_prompt(motion: &str) -> String {
     if has("legs") || has("knees") { m.into() } else { format!("{m}. {detail}") }
 }
 
+/// Spokojny ruch z natury zmienia niewiele, więc nie jest wadą.
+fn is_calm(motion: &str) -> bool {
+    let m = motion.to_lowercase();
+    ["idle", "breath", "blink", "sway", "float", "hover", "sleep"].iter().any(|w| m.contains(w))
+}
+
+/// Czy wariant to widok z innej strony (musi zmienić się rysunek, a nie tylko kolor).
+fn is_view(v: &str) -> bool {
+    let v = v.to_lowercase();
+    ["view", "from behind", "from the back", "from the side", "from above"].iter().any(|w| v.contains(w))
+}
+
 fn preset_variants(name: &str) -> Result<Vec<String>, String> {
     let view = |v: &str| format!("the same object seen from another side: {v}, same pose and scale");
     Ok(match name {
@@ -205,7 +221,32 @@ impl Core {
     }
 
     /// Obraz postaci + opis ruchu -> klatki PNG bez tła, arkusz, JSON i GIF.
-    pub fn generate_animation(&self, req: AnimationRequest) -> Result<SetReply, String> {
+    /// Nieudana animacja jest robiona ponownie z innym seedem, zostaje najlepsza próba.
+    pub fn generate_animation(&self, mut req: AnimationRequest) -> Result<SetReply, String> {
+        let attempts = attempts_or(req.attempts, req.seed)?;
+        let base = req.seed.filter(|s| *s >= 0).unwrap_or_else(|| now().subsec_nanos() as i64);
+        let mut secs = 0.0;
+        let (mut out, q) = quality::best_of(
+            attempts,
+            |i| {
+                req.seed = Some(quality::seed_for(base, i));
+                let (r, v) = self.animate_once(req.clone())?;
+                // obraz postaci z opisu powstaje raz, kolejne próby zmieniają tylko ruch
+                req.asset_id = r.asset.parent_id.clone();
+                secs += r.secs;
+                Ok((r, v))
+            },
+            |r: SetReply| {
+                let _ = self.delete_asset(&r.asset.id);
+            },
+        )?;
+        out.secs = secs;
+        out.warnings.extend(q.issues.iter().map(|i| format!("kontrola jakości (prób: {}): {i}", q.attempts)));
+        out.asset = self.update_asset(&out.asset.id, |a| a.quality = Some(q))?;
+        Ok(out)
+    }
+
+    fn animate_once(&self, req: AnimationRequest) -> Result<(SetReply, quality::Verdict), String> {
         if req.motion.trim().is_empty() {
             return Err("podaj ruch (motion), np. 'walking in place, side view'".into());
         }
@@ -307,18 +348,19 @@ impl Core {
         keyed = picked.iter().map(|i| keyed[*i].clone()).collect();
         let worst = keyed.iter().map(|k| k.1).fold(1.0, f32::min);
         // tło nie zostało jednolite: segmentacja dla WSZYSTKICH klatek, bo mieszanie metod dałoby migotanie
-        let (cut, method): (Vec<RgbaImage>, String) = if worst < 0.85 {
-            warnings.push(format!("model wideo zmienił jednolite tło (zgodność brzegu {:.0}%): sprawdź krawędzie klatek albo użyj innego seeda", worst * 100.0));
+        let (mut cut, method): (Vec<RgbaImage>, String) = if worst < 0.85 {
             let r: Vec<_> = video.iter().map(|f| self.cutout_rgba(f, &dir, 60.0)).collect();
             let m = r[0].1.clone();
             (r.into_iter().map(|x| x.0).collect(), m)
         } else {
             (keyed.into_iter().map(|k| k.0).collect(), format!("kolor tła ({key_name})"))
         };
+        sprites::match_colors(&mut cut, &obj);
         let frames = sprites::crop_together(&cut, Some(side)).ok_or("po wycięciu tła klatki są puste; spróbuj innego seeda")?;
         let motion = sprites::motion(&frames);
-        if motion < 6.0 {
-            warnings.push("postać rusza się bardzo mało; jeśli to nie miał być spokojny ruch, opisz dokładnie, co robią nogi, ręce i tułów, albo zmień seed".into());
+        let mut verdict = quality::check_animation(&frames, worst, motion, if is_calm(&req.motion) { 0.5 } else { 6.0 }, looped);
+        if let Some(v) = cut.iter().map(quality::check_object).find(|v| !v.passed()) {
+            verdict = verdict.join(v);
         }
 
         let frames_dir = dir.join("frames");
@@ -361,19 +403,22 @@ impl Core {
             tags: req.tags,
             parent_id: Some(src.id),
             refs: vec![],
+            quality: None,
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         guard.1 = true;
-        Ok(SetReply {
+        let reply = SetReply {
             asset, secs, warnings,
             details: serde_json::json!({"frames": frames.len(), "frame_width": w, "frame_height": h, "columns": cols, "fps": fps, "loop": looped, "cutout": method, "motion": motion, "video_range": [from, to]}),
             preview: text(&sheet_path),
-        })
+        };
+        Ok((reply, verdict))
     }
 
     /// Ten sam obiekt w kilku wersjach: skiny, poziomy ulepszeń, widoki z różnych stron.
     pub fn generate_variants(&self, req: VariantsRequest) -> Result<VariantsReply, String> {
         let src = self.get_asset(&req.asset_id).ok_or_else(|| format!("nie ma zasobu '{}'", req.asset_id))?;
+        let attempts = attempts_or(req.attempts, req.seed)?;
         let mut list = req.preset.as_deref().map(preset_variants).transpose()?.unwrap_or_default();
         list.extend(req.variants.iter().filter(|v| !v.trim().is_empty()).cloned());
         if list.is_empty() || list.len() > 16 {
@@ -386,8 +431,21 @@ impl Core {
         let k = 768.0 / src.width.max(src.height).max(1) as f32;
         let (w, h) = (side((src.width as f32 * k) as u32), side((src.height as f32 * k) as u32));
         let mut out = VariantsReply { items: vec![], errors: vec![] };
-        for v in list {
-            let r = self.generate(GenRequest {
+        let from_preset = list.len() - req.variants.iter().filter(|v| !v.trim().is_empty()).count();
+        let source = transparent.then(|| self.object_of(&src, &std::env::temp_dir())).transpose()?;
+        // Widoki z gotowej listy porównujemy między sobą, a nie ze źródłem: jeden z nich może być taki jak źródło.
+        let mut views: Vec<RgbaImage> = vec![];
+        for (n, v) in list.into_iter().enumerate() {
+            let view = is_view(&v);
+            let check = |_: &Asset, img: &RgbaImage| match &source {
+                Some(_) if view && n < from_preset => views.iter().map(|o| quality::check_variant(o, img, true)).max_by(|a, b| a.penalty.total_cmp(&b.penalty)).unwrap_or_default(),
+                Some(s) => quality::check_variant(s, img, view),
+                None => Default::default(),
+            };
+            let stronger = |_: u32, r: &mut GenRequest| {
+                r.prompt.push_str(if view { " Rotate the object, show its other side." } else { " The change must be large and clearly visible." });
+            };
+            let r = self.generate_checked(GenRequest {
                 prompt: variant_prompt(&v, transparent),
                 width: Some(w),
                 height: Some(h),
@@ -398,11 +456,14 @@ impl Core {
                 tags: req.tags.iter().cloned().chain(["variant".to_string()]).collect(),
                 parent_id: Some(src.id.clone()),
                 ..Default::default()
-            });
+            }, attempts, check, stronger);
             match r {
                 Ok(mut r) => {
                     r.asset = self.update_asset(&r.asset.id, |a| a.prompt = format!("{} | {v}", src.prompt))?;
                     r.next_step = None;
+                    if view && r.asset.transparent {
+                        views.extend(image::open(&r.asset.image_path).map(|i| i.to_rgba8()));
+                    }
                     out.items.push(r);
                 }
                 // brak modelu dotyczy każdego wariantu, więc nie próbujemy dalej
@@ -499,6 +560,7 @@ impl Core {
             tags: req.tags,
             parent_id: None,
             refs: vec![],
+            quality: None,
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         guard.1 = true;

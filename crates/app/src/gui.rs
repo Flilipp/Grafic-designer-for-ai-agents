@@ -406,7 +406,8 @@ impl GuiApp {
                 let req = VariantsRequest { asset_id: self.sets.source.clone(), variants: list, preset: (!self.sets.preset.is_empty()).then(|| self.sets.preset.clone()), ..Default::default() };
                 self.run_set(ctx, move |c| {
                     let r = c.generate_variants(req)?;
-                    Ok((with_warnings(format!("Gotowe warianty: {}", r.items.len()), &r.errors), r.items.into_iter().map(|i| i.asset.image_path).collect()))
+                    let notes: Vec<String> = r.errors.iter().cloned().chain(r.items.iter().filter(|i| !i.warnings.is_empty()).map(|i| format!("{}: {}", i.asset.id, i.warnings.join("; ")))).collect();
+                    Ok((with_warnings(format!("Gotowe warianty: {}", r.items.len()), &notes), r.items.into_iter().map(|i| i.asset.image_path).collect()))
                 });
             }
             if !self.cache.variants {

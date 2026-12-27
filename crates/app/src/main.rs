@@ -6,6 +6,7 @@ mod hw;
 mod mcp;
 mod postprocess;
 mod preview;
+mod quality;
 mod selftest;
 mod sprites;
 mod tiles;

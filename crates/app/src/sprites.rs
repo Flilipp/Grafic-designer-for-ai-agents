@@ -143,32 +143,65 @@ pub fn key_out(img: &RgbImage, key: [u8; 3], object_dist: f32) -> (RgbaImage, f3
     (out, clean)
 }
 
-/// Usuwa plamy, w których żaden piksel nie jest wyraźnie widoczny: to nierówności tła, a nie obiekt.
-/// Bez tego smugi migają w animacji i psują wspólne przycięcie klatek.
-fn drop_faint_specks(img: &mut RgbaImage) {
+/// Spójne obszary pikseli o alfie co najmniej `min_alpha`, jako listy indeksów (y * szerokość + x).
+fn regions(img: &RgbaImage, min_alpha: u8) -> Vec<Vec<usize>> {
     let (w, h) = (img.width() as usize, img.height() as usize);
-    let mut seen = vec![false; w * h];
+    let mut todo: Vec<bool> = img.pixels().map(|p| p.0[3] >= min_alpha.max(1)).collect();
+    let mut out = Vec::new();
     for start in 0..w * h {
-        let alpha = |img: &RgbaImage, i: usize| img.get_pixel((i % w) as u32, (i / w) as u32).0[3];
-        if seen[start] || alpha(img, start) == 0 {
+        if !std::mem::take(&mut todo[start]) {
             continue;
         }
-        seen[start] = true;
-        let (mut blob, mut next, mut strongest) = (vec![start], 0, 0);
+        let (mut blob, mut next) = (vec![start], 0);
         while next < blob.len() {
             let i = blob[next];
             next += 1;
-            strongest = strongest.max(alpha(img, i));
             let (x, y) = (i % w, i / w);
             for n in [(x > 0).then(|| i - 1), (x + 1 < w).then(|| i + 1), (y > 0).then(|| i - w), (y + 1 < h).then(|| i + w)].into_iter().flatten() {
-                if !seen[n] && alpha(img, n) > 0 {
-                    seen[n] = true;
+                if std::mem::take(&mut todo[n]) {
                     blob.push(n);
                 }
             }
         }
-        if strongest < 200 {
-            blob.iter().for_each(|i| img.get_pixel_mut((i % w) as u32, (i / w) as u32).0[3] = 0);
+        out.push(blob);
+    }
+    out
+}
+
+/// Wielkości (w pikselach) osobnych części obrazu.
+pub fn blobs(img: &RgbaImage, min_alpha: u8) -> Vec<usize> {
+    regions(img, min_alpha).iter().map(Vec::len).collect()
+}
+
+/// Usuwa plamy, w których żaden piksel nie jest wyraźnie widoczny: to nierówności tła, a nie obiekt.
+/// Bez tego smugi migają w animacji i psują wspólne przycięcie klatek.
+fn drop_faint_specks(img: &mut RgbaImage) {
+    let w = img.width() as usize;
+    for blob in regions(img, 1) {
+        let at = |i: &usize| ((i % w) as u32, (i / w) as u32);
+        if blob.iter().all(|i| img.get_pixel(at(i).0, at(i).1).0[3] < 200) {
+            blob.iter().for_each(|i| img.get_pixel_mut(at(i).0, at(i).1).0[3] = 0);
+        }
+    }
+}
+
+/// Model wideo podbija kontrast i nasycenie: klatki dostają średni kolor i kontrast obrazu źródłowego.
+/// Poprawka jest jedna dla całej animacji (bez migotania) i liczona z jej początku, zanim pojawią się efekty ruchu.
+pub fn match_colors(frames: &mut [RgbaImage], source: &RgbaImage) {
+    fn stats<'a>(imgs: impl Iterator<Item = &'a RgbaImage>) -> Option<([f32; 3], [f32; 3])> {
+        let (mut n, mut s, mut q) = (0f64, [0f64; 3], [0f64; 3]);
+        for p in imgs.flat_map(|i| i.pixels()).filter(|p| p.0[3] > 200) {
+            n += 1.0;
+            (0..3).for_each(|c| { let v = p.0[c] as f64; s[c] += v; q[c] += v * v; });
+        }
+        (n > 0.0).then(|| ([0, 1, 2].map(|c| (s[c] / n) as f32), [0, 1, 2].map(|c| (q[c] / n - (s[c] / n).powi(2)).max(0.0).sqrt() as f32)))
+    }
+    let first = frames.len().div_ceil(3);
+    let (Some((m0, d0)), Some((m1, d1))) = (stats(std::iter::once(source)), stats(frames[..first].iter())) else { return };
+    let gain = [0, 1, 2].map(|c| if d1[c] > 1.0 { (d0[c] / d1[c]).clamp(0.6, 1.6) } else { 1.0 });
+    for p in frames.iter_mut().flat_map(|f| f.pixels_mut()) {
+        for c in 0..3 {
+            p.0[c] = ((p.0[c] as f32 - m1[c]) * gain[c] + m0[c]).round().clamp(0.0, 255.0) as u8;
         }
     }
 }
@@ -366,6 +399,18 @@ mod tests {
         (20..40).for_each(|x| (20..40).for_each(|y| img.put_pixel(x, y, Rgb([200, 160, 90]))));
         let (cut, _) = key_out(&img, [255, 0, 255], 200.0);
         assert_eq!(bbox(&cut), Some((20, 20, 20, 20)));
+    }
+
+    #[test]
+    fn frames_get_the_colors_of_the_source() {
+        let img = |a: [u8; 3], b: [u8; 3]| RgbaImage::from_fn(40, 40, |x, _| { let c = if x < 20 { a } else { b }; Rgba([c[0], c[1], c[2], 255]) });
+        let source = img([100, 60, 40], [140, 100, 60]);
+        let mut frames = vec![img([90, 45, 40], [150, 105, 60]); 3];
+        match_colors(&mut frames, &source);
+        for (x, want) in [(5, [100, 60, 40]), (30, [140, 100, 60])] {
+            let got = frames[2].get_pixel(x, 5).0;
+            assert!((0..3).all(|c| (got[c] as i32 - want[c]).abs() <= 1), "{got:?} {want:?}");
+        }
     }
 
     #[test]

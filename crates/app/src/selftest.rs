@@ -211,7 +211,7 @@ fn synthetic(core: &Core, id: &str, img: image::DynamicImage, style: Option<&str
     core.add_asset(crate::core::Asset {
         id: id.into(), created: 0, prompt: prompt.into(), negative: String::new(), style: style.map(String::from), mode: "selftest".into(), model: String::new(), seed: 1,
         width: img.width(), height: img.height(), steps: 0, cfg: 0.0, image_path: path.clone(), thumb_path: path, pbr: Default::default(), mesh: Default::default(),
-        sprites: Default::default(), transparent: img.color().has_alpha(), source_path: None, tags: vec!["selftest-sets".into()], parent_id: None, refs: vec![],
+        sprites: Default::default(), transparent: img.color().has_alpha(), source_path: None, tags: vec!["selftest-sets".into()], parent_id: None, refs: vec![], quality: None,
     })?;
     Ok(id.into())
 }

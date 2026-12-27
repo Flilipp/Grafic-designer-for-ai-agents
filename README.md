@@ -61,13 +61,17 @@ Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo
 
 **Animacja (`generate_animation`).** Obiekt trafia na jednolite tło w kolorze, którego sam nie ma, Wan 2.2 TI2V 5B robi z niego krótkie wideo, a aplikacja wybiera klatki, wycina tło i kadruje wszystkie klatki tak samo, żeby postać nie skakała. Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`.
 - `loop` (domyślnie włączone) szuka w wideo miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
-- Cień na jednolitym tle jest wycinany razem z tłem.
+- Cień na jednolitym tle jest wycinany razem z tłem. Kolory klatek są dopasowywane do obrazu źródłowego.
 - Opisuj jeden prosty ruch, po angielsku. Chód i bieg program sam opisuje dokładniej; przy innych ruchach napisz, co robią nogi, ręce i tułów, bo po krótkim opisie postać potrafi stać. Gdy postać stoi albo tło się zmieniło, odpowiedź ma ostrzeżenie w `warnings`: zmień `seed` lub opis.
 - Model wideo potrafi zmienić drobne szczegóły postaci między klatkami, więc klatki warto obejrzeć przed użyciem.
 
 **Warianty (`generate_variants`).** FLUX.2 klein dostaje obraz z biblioteki jako wzorzec i rysuje ten sam obiekt w nowej wersji. Gotowe listy: `upgrade_levels`, `directions_4`, `directions_8`; można też podać własne opisy. To samo daje `generate_asset` z referencją `mode: "subject"`. Dodanie tego modelu nie zmienia modelu domyślnego.
 
 **Kafelki (`generate_tileset`).** Z dwóch tekstur powstaje 16 kafelków: `path` (droga) albo `terrain` (brzeg dwóch terenów). Kształt granicy liczy program, a nie model AI, więc sąsiednie kafelki zawsze się łączą. Numer kafelka to suma: dla `path` boki z drogą (góra 1, prawo 2, dół 4, lewo 8), dla `terrain` rogi z drugim terenem (lewy górny 1, prawy górny 2, prawy dolny 4, lewy dolny 8). `sample_map.png` pokazuje przykładową mapę.
+
+**Kontrola jakości.** Każdy obiekt bez tła, wariant i animacja jest sprawdzany po wygenerowaniu. Gdy program wykryje wadę, robi kolejną próbę z innym seedem i zostawia najlepszą (`attempts`, 1..5; domyślnie 2, a przy podanym seedzie 1). Wynik jest w `asset.quality` (`passed`, `issues`), a nieudane próby są usuwane.
+- Wykrywa: obiekt ucięty przez krawędź, dwa obiekty zamiast jednego, wariant prawie taki sam jak wzorzec, widok, który nie został obrócony, postać stojącą w miejscu, zabrudzone tło i skok w miejscu zapętlenia.
+- Nie wykrywa: niezgodności z opisem, brakujących szczegółów i błędów anatomii. To musi ocenić agent albo człowiek na podglądzie.
 
 Stan: kafelki są sprawdzone testami. FLUX.2 klein 4B (Q4) i FastWan 2.2 5B sprawdzono na procesorze, uruchamiając `sd-cli` osobno, a klatki wideo wycięła i złożyła aplikacja.
 - Skiny i poziomy ulepszeń: styl i kształt obiektu się trzymają, ale model potrafi pominąć część opisu.

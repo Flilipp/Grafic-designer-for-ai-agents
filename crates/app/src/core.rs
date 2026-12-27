@@ -203,6 +203,9 @@ pub struct Asset {
     pub parent_id: Option<String>,
     #[serde(default)]
     pub refs: Vec<RefImage>,
+    /// wynik automatycznej kontroli jakości; brak = nie sprawdzano
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<crate::quality::Quality>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -256,6 +259,9 @@ pub struct GenRequest {
     pub hires_scale: Option<f32>,
     /// 0..1: im niżej, tym wierniejsze szkicowi (domyślnie 0.4)
     pub hires_strength: Option<f32>,
+    /// 1..5: ile razy ponowić z innym seedem, gdy kontrola jakości wykryje wadę (tylko z `transparent`);
+    /// domyślnie 2, a przy podanym seedzie 1
+    pub attempts: Option<u32>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -371,6 +377,15 @@ fn klein_args(m: &ModelInfo, all: &[ModelInfo]) -> Result<Vec<String>, String> {
 
 /// Heurystyka: czy opis wygląda na polski. Modele (FLUX, SD) rozumieją praktycznie tylko angielski i przy polskim
 /// opisie rysują coś zupełnie innego, więc lepiej ostrzec niż milczeć. Polskie znaki albo typowe polskie słowa.
+/// Liczba prób: podana (1..5) albo 2; przy podanym seedzie 1, bo wtedy chodzi o ten konkretny wynik.
+pub fn attempts_or(attempts: Option<u32>, seed: Option<i64>) -> Result<u32, String> {
+    match attempts {
+        Some(n) if (1..=5).contains(&n) => Ok(n),
+        Some(_) => Err("attempts: 1..5".into()),
+        None => Ok(if seed.is_some_and(|s| s >= 0) { 1 } else { 2 }),
+    }
+}
+
 pub fn looks_polish(text: &str) -> bool {
     const COMMON: [&str; 28] = [
         "drewniana", "drewniany", "skrzynka", "dom", "domek", "kot", "pies", "miecz", "zamek", "las", "woda", "czerwony", "niebieski", "zielony",
@@ -595,7 +610,9 @@ impl Core {
             Ok(m.remove(pos))
         })?;
         let root = self.cfg.data_dir.join("assets");
-        if let Some(dir) = Path::new(&a.image_path).parent() {
+        // animacja trzyma obraz w podfolderze, więc najpierw folder o nazwie id
+        let own = root.join(&a.id);
+        if let Some(dir) = if own.is_dir() { Some(own.as_path()) } else { Path::new(&a.image_path).parent() } {
             if is_strictly_under(dir, &root) {
                 let _ = std::fs::remove_dir_all(dir);
             }
@@ -904,7 +921,51 @@ impl Core {
         Ok(Model3dReply { asset, stats, secs, preview })
     }
 
+    /// Generacja z kontrolą jakości: obiekt bez tła, który wyszedł ucięty albo podwójny, jest robiony ponownie.
     pub fn generate(&self, req: GenRequest) -> Result<GenReply, String> {
+        let attempts = attempts_or(req.attempts, req.seed)?;
+        self.generate_checked(req, attempts, |_, _| Default::default(), |_, _| ())
+    }
+
+    /// `check` dokłada własne wymagania, `adjust` zmienia zlecenie przed kolejną próbą (numer od 1).
+    pub(crate) fn generate_checked(
+        &self,
+        req: GenRequest,
+        attempts: u32,
+        check: impl Fn(&Asset, &image::RgbaImage) -> crate::quality::Verdict,
+        adjust: impl Fn(u32, &mut GenRequest),
+    ) -> Result<GenReply, String> {
+        use crate::quality;
+        let mut secs = 0.0;
+        let run = |i: u32| {
+            let mut r = req.clone();
+            if i > 0 {
+                r.seed = r.seed.filter(|s| *s >= 0).map(|s| quality::seed_for(s, i));
+                adjust(i, &mut r);
+            }
+            let out = self.generate_once(r)?;
+            secs += out.secs;
+            let mut v = quality::Verdict::default();
+            if out.asset.transparent {
+                let img = image::open(&out.asset.image_path).map_err(|e| e.to_string())?.to_rgba8();
+                v = quality::check_object(&img).join(check(&out.asset, &img));
+            } else if req.transparent == Some(true) && !out.warnings.is_empty() && !req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture")) {
+                v.add("nie udało się wyciąć tła".into(), 5.0);
+            }
+            Ok((out, v))
+        };
+        let (mut out, q) = quality::best_of(attempts, run, |r: GenReply| {
+            let _ = self.delete_asset(&r.asset.id);
+        })?;
+        out.secs = secs;
+        if req.transparent == Some(true) {
+            out.warnings.extend(q.issues.iter().map(|i| format!("kontrola jakości (prób: {}): {i}", q.attempts)));
+            out.asset = self.update_asset(&out.asset.id, |a| a.quality = Some(q))?;
+        }
+        Ok(out)
+    }
+
+    fn generate_once(&self, req: GenRequest) -> Result<GenReply, String> {
         if req.prompt.trim().is_empty() {
             return Err("prompt jest pusty".into());
         }
@@ -1174,6 +1235,7 @@ impl Core {
             tags: req.tags,
             parent_id: req.parent_id,
             refs: subject.into_iter().chain(references).collect(),
+            quality: None,
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
         let next_step = (requested == "auto").then(|| {
@@ -1200,7 +1262,7 @@ mod tests {
         Asset {
             id: id.into(), created: 1, prompt: "p".into(), negative: String::new(), style: None, mode: "draft".into(), model: "m".into(),
             seed: 1, width: 8, height: 8, steps: 1, cfg: 1.0, image_path: String::new(), thumb_path: String::new(),
-            pbr: Default::default(), mesh: Default::default(), sprites: Default::default(), transparent: false, source_path: None, tags: vec![], parent_id: None, refs: vec![],
+            pbr: Default::default(), mesh: Default::default(), sprites: Default::default(), transparent: false, source_path: None, tags: vec![], parent_id: None, refs: vec![], quality: None,
         }
     }
 
