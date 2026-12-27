@@ -146,7 +146,7 @@ pub fn remove_background(img: &RgbImage, tolerance: f32, strip_shadows: bool) ->
             }
         }
         let exact = blob.iter().filter(|i| dist(*i % wi, *i / wi) < 8.0).count();
-        if blob.len() * 250 > wi * hi && exact * 10 >= blob.len() * 8 {
+        if blob.len() * 500 > wi * hi && exact * 10 >= blob.len() * 8 {
             blob.iter().for_each(|i| is_bg[*i] = true);
         }
     }

@@ -126,15 +126,17 @@ pub fn palette_gap(a: &RgbaImage, b: &RgbaImage) -> f32 {
 }
 
 /// Klatka animacji z póz: ta sama postać co we wzorcu, ale inna poza niż w poprzedniej klatce.
-pub fn check_pose(source: &RgbaImage, previous: Option<&RgbaImage>, img: &RgbaImage) -> Verdict {
+/// `calm`: ruch z natury drobny (np. oddychanie), więc wystarczy, że klatki nie są identyczne.
+pub fn check_pose(source: &RgbaImage, previous: Option<&RgbaImage>, img: &RgbaImage, calm: bool) -> Verdict {
     let mut v = Verdict::default();
     // dobre pozy w próbie miały 0,08..0,11, inny skin tego samego obiektu 0,75
     let gap = palette_gap(source, img);
     if gap > 0.35 {
         v.add(format!("postać ma inne kolory niż we wzorcu (różnica {:.0}%)", gap * 100.0), 1.0 + gap);
     }
-    if let Some(l) = previous.and_then(|p| compare(p, img)).filter(|l| l.changed < 0.04) {
-        v.add("poza jest taka sama jak w poprzedniej klatce".into(), 2.0 - l.changed);
+    // sąsiednie pozy udanego chodu miały zgodność do 0,81, a niemal powtórzone pozy biegu od 0,88
+    if let Some(l) = previous.and_then(|p| compare(p, img)).filter(|l| l.changed < 0.04 || (!calm && l.edges > 0.85)) {
+        v.add(format!("poza prawie nie różni się od poprzedniej klatki (rysunek zgodny w {:.0}%)", l.edges * 100.0), 1.0 + l.edges);
     }
     v
 }
@@ -228,8 +230,8 @@ mod tests {
         assert!(!check_variant(&src, &src, false).passed());
         assert!(check_variant(&src, &recolor, false).passed());
         assert!(!check_variant(&src, &src, true).passed());
-        assert!(!check_pose(&src, Some(&src), &src).passed() && check_pose(&src, Some(&src), &turned).passed() && check_pose(&src, None, &src).passed());
-        assert!(check_pose(&src, None, &recolor).issues[0].contains("kolory"));
+        assert!(!check_pose(&src, Some(&src), &src, true).passed() && check_pose(&src, Some(&src), &turned, false).passed() && check_pose(&src, None, &src, false).passed());
+        assert!(check_pose(&src, None, &recolor, false).issues[0].contains("kolory"));
         assert!(check_variant(&src, &turned, true).passed(), "{:?}", compare(&src, &turned));
     }
 

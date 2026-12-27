@@ -390,7 +390,7 @@ impl GuiApp {
                     });
                 }
             });
-            ui.label("własne pozy po angielsku, każda klatka w osobnym wierszu (chód i bieg mają gotowe)");
+            ui.label("własne pozy po angielsku, każda klatka w osobnym wierszu (chód, bieg i atak mają gotowe)");
             ui.add(egui::TextEdit::multiline(&mut self.sets.poses).desired_rows(2).hint_text("raising the sword high above the head"));
             ui.horizontal(|ui| {
                 ui.label("zachowaj szczegóły (po angielsku)");

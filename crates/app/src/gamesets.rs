@@ -17,7 +17,7 @@ pub struct AnimationRequest {
     pub prompt: Option<String>,
     /// ruch, np. "walking in place, side view"
     pub motion: String,
-    /// "poses" (FLUX.2 klein rysuje kolejne pozy), "video" (Wan 2.2) albo "auto": pozy dla chodu, biegu i własnej listy `poses`
+    /// "poses" (FLUX.2 klein rysuje kolejne pozy), "video" (Wan 2.2) albo "auto": pozy dla chodu, biegu, ataku i własnej listy `poses`
     pub method: Option<String>,
     /// własne pozy po angielsku, po jednej na klatkę (2..16), np. dla ataku; "@source" = obraz źródłowy bez zmian
     pub poses: Vec<String>,
@@ -163,11 +163,12 @@ fn preset_poses(motion: &str) -> Option<Vec<String>> {
             "the body is lowered, both knees are strongly bent, the front foot is flat on the ground and carries the weight, the back foot is lifting its heel off the ground",
         ])
     } else if has(&["run", "runs", "running", "sprint", "sprinting"]) {
-        ("running fast forward, the body leans forward", vec![
-            "a very long stride in the air, both feet are off the ground, the front leg is stretched forward and the back leg is stretched backward",
-            "landing on the front foot with a strongly bent knee, the other foot is kicked up high behind the body",
-            "standing on one bent leg, the other knee is passing forward next to it with the foot lifted off the ground",
-            "pushing off the ground with the toes of the back leg, the front knee is lifted very high",
+        ("running", vec![
+            "fast forward, the body leans forward, a very long stride in the air, both feet are off the ground, the front leg is stretched forward and the back leg is stretched backward",
+            "the body is raised high on the toes of the back leg, the other leg swings far forward with a bent knee, its foot is in the air in front of the body, elbows bent",
+            SOURCE_POSE,
+            "the middle of a step: standing upright on one straight leg, the other knee is lifted very high in front of the belly, its foot is under the knee in the air, elbows bent",
+            SOURCE_POSE,
         ])
     } else if has(&["attack", "attacks", "attacking", "swing", "swings", "swinging", "strike", "strikes", "striking", "slash", "slashing", "chop", "chopping"]) {
         // opis użytkownika nazywa broń; samo "weapon" kończyło się wymyślonym mieczem
@@ -379,7 +380,7 @@ impl Core {
                 frames.push(standing.clone());
                 continue;
             }
-            let check = |_: &Asset, img: &RgbaImage| quality::check_pose(&obj, frames.last(), img);
+            let check = |_: &Asset, img: &RgbaImage| quality::check_pose(&obj, frames.last(), img, is_calm(&req.motion));
             let r = self.generate_checked(GenRequest {
                 prompt: pose_prompt(pose, req.keep.as_deref()),
                 width: Some(POSE_SIDE),

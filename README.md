@@ -60,23 +60,23 @@ powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
 
 **Animacja (`generate_animation`).** Folder zasobu zawiera `frames\`, `sheet.png`, `sheet.json` (układ Aseprite) i `preview.gif`, a wszystkie klatki mają ten sam kadr. Są dwie metody (`method`, domyślnie `auto`):
-- `poses`: FLUX.2 klein rysuje każdą klatkę jako nową pozę tej samej postaci. Najlepiej trzyma wygląd i nie wymaga modelu wideo. Chód ma gotowe 6 klatek pełnego kroku (4 nowe pozy i dwa razy obraz źródłowy), bieg 4 pozy. Model nie rozumie poleceń „lewa noga” i „prawa noga”, więc sprawdź na podglądzie, czy nogi się zmieniają. Dla innych ruchów, np. ataku, podaj listę `poses`: po angielsku, jedna poza na klatkę, z opisem rąk, nóg i tułowia (`@source` wstawia obraz źródłowy bez zmian). Gdy model zmienia szczegół (w próbie dorysował but bosemu goblinowi), wpisz go w `keep`, np. `bare feet on both legs`.
+- `poses`: FLUX.2 klein rysuje każdą klatkę jako nową pozę tej samej postaci. Najlepiej trzyma wygląd i nie wymaga modelu wideo. Chód ma gotowe 6 klatek pełnego kroku (4 nowe pozy i dwa razy obraz źródłowy), bieg 5 (3 nowe pozy), atak 4 (3 nowe pozy). Przy ataku nazwij broń w `motion`, np. `swinging a wooden club`: przy samym „weapon” model wymyślił miecz. Model nie rozumie poleceń „lewa noga” i „prawa noga”, więc sprawdź na podglądzie, czy nogi się zmieniają. Dla innych ruchów podaj listę `poses`: po angielsku, jedna poza na klatkę, z opisem rąk, nóg i tułowia (`@source` wstawia obraz źródłowy bez zmian). Gdy model zmienia szczegół (w próbie dorysował but bosemu goblinowi), wpisz go w `keep`, np. `bare feet on both legs`.
 - `video`: Wan 2.2 TI2V 5B robi krótkie wideo na jednolitym tle, a aplikacja wybiera klatki i wycina tło razem z cieniem. Pasuje do płynnych ruchów i efektów. Wygląd postaci trochę się zmienia; kolory są dopasowywane do obrazu źródłowego.
 - `loop` (domyślnie włączone) w metodzie `video` szuka miejsca, w którym ruch się powtarza, i tam zszywa pętlę (`video_range` w odpowiedzi). Dla ataku albo śmierci ustaw `false`.
-- `auto` wybiera pozy dla chodu, biegu i własnej listy `poses`, a wideo dla reszty.
+- `auto` wybiera pozy dla chodu, biegu, ataku i własnej listy `poses`, a wideo dla reszty.
 
 **Warianty (`generate_variants`).** FLUX.2 klein dostaje obraz z biblioteki jako wzorzec i rysuje ten sam obiekt w nowej wersji. Gotowe listy: `upgrade_levels`, `directions_4`, `directions_8`; można też podać własne opisy. To samo daje `generate_asset` z referencją `mode: "subject"`. Dodanie tego modelu nie zmienia modelu domyślnego.
 
 **Kafelki (`generate_tileset`).** Z dwóch tekstur powstaje 16 kafelków: `path` (droga) albo `terrain` (brzeg dwóch terenów). Kształt granicy liczy program, a nie model AI, więc sąsiednie kafelki zawsze się łączą. Numer kafelka to suma: dla `path` boki z drogą (góra 1, prawo 2, dół 4, lewo 8), dla `terrain` rogi z drugim terenem (lewy górny 1, prawy górny 2, prawy dolny 4, lewy dolny 8). `sample_map.png` pokazuje przykładową mapę.
 
 **Kontrola jakości.** Każdy obiekt bez tła, wariant i animacja jest sprawdzany po wygenerowaniu. Gdy program wykryje wadę, robi kolejną próbę z innym seedem i zostawia najlepszą (`attempts`, 1..5; domyślnie 2, a przy podanym seedzie 1). Wynik jest w `asset.quality` (`passed`, `issues`), a nieudane próby są usuwane.
-- Wykrywa: obiekt ucięty przez krawędź, dwa obiekty zamiast jednego, wariant prawie taki sam jak wzorzec, widok, który nie został obrócony, postać stojącą w miejscu, zabrudzone tło i skok w miejscu zapętlenia.
+- Wykrywa: obiekt ucięty przez krawędź, dwa obiekty zamiast jednego, wariant prawie taki sam jak wzorzec, widok, który nie został obrócony, postać stojącą w miejscu, prawie powtórzoną pozę, zabrudzone tło i skok w miejscu zapętlenia.
 - Nie wykrywa: niezgodności z opisem, brakujących szczegółów i błędów anatomii. To musi ocenić agent albo człowiek na podglądzie.
 
 Stan: kafelki są sprawdzone testami. FLUX.2 klein 4B (Q4) i FastWan 2.2 5B sprawdzono na procesorze, uruchamiając `sd-cli` osobno, a klatki wideo wycięła i złożyła aplikacja.
 - Skiny i poziomy ulepszeń: styl i kształt obiektu się trzymają, ale model potrafi pominąć część opisu.
 - Widoki z innych stron (`directions_*`): w próbie widok z tyłu wyszedł prawie taki sam jak z przodu, więc na razie na nich nie polegaj.
-- Animacja z póz: w próbie na jednej postaci (goblin, widok z boku) wyszedł pełny krok na zmianę obiema nogami i wygląd zgodny z oryginałem. Ręce się nie ruszały. Biegu i innych postaci nie sprawdzono.
+- Animacja z póz: w próbie na jednej postaci (goblin, widok z boku) wyszedł pełny krok na zmianę obiema nogami i wygląd zgodny z oryginałem. Ręce się nie ruszały. Atak pałką (`loop: false`) wyszedł dobrze. W biegu nogi się zmieniają, ale długi sus robi tylko jedna z nich. Innych postaci i widoku z góry nie sprawdzono.
 - Animacja z wideo: ruch jest wyraźny, ale w próbie chodu postać nie zmieniała nogi prowadzącej.
 - Niesprawdzone: czas i zużycie VRAM na karcie graficznej oraz zwykły Wan 2.2 (testy 9 i 10 w `--run-tests`).
 
