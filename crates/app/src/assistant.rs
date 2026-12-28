@@ -133,7 +133,7 @@ impl Assistant {
             body["model"] = CHAT_MODEL.into();
             // zapas na rozumowanie, gdyby serwer pominął jego wyłączenie
             body["max_completion_tokens"] = (max_tokens + 1500).into();
-            a.post(&a.chat_url(), "application/json", body.to_string().as_bytes(), Duration::from_secs(180))?
+            a.chat(&body)?
         } else {
             return Err("brak modelu do czytania opisów: uruchom fetch-game-models.ps1 -Only assistant albo podaj konto Cloudflare w ustawieniach".into());
         };
@@ -191,8 +191,8 @@ fn missing(claims: &[String], v: &Value) -> Result<Vec<String>, String> {
 fn is_visible_claim(c: &str) -> bool {
     let c = c.to_lowercase();
     let words: Vec<&str> = c.split(|x: char| !x.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    const SKIP: [&str; 24] = [
-        "view", "viewed", "style", "styled", "background", "sprite", "game", "isometric", "perspective", "fantasy", "centered", "cartoon", "outlines", "art",
+    const SKIP: [&str; 27] = [
+        "view", "viewed", "whole", "seen", "facing", "style", "styled", "background", "sprite", "game", "isometric", "perspective", "fantasy", "centered", "cartoon", "outlines", "art",
         "taller", "larger", "bigger", "stronger", "smaller", "thicker", "wider", "more", "than", "previous",
     ];
     words.len() > 1 && !words.iter().any(|w| SKIP.contains(w)) && !c.contains("full body")
@@ -218,7 +218,7 @@ mod tests {
     fn cfg(name: &str, url: String) -> Config {
         let dir = std::env::temp_dir().join(format!("truchan-assist-{name}-{}", std::process::id()));
         let c = Config::default_for(&dir);
-        Account { account_id: "abc".into(), token: "t".into(), url: Some(url) }.save(&c.cloudflare_file).unwrap();
+        Account { account_id: "abc".into(), token: "t".into(), url: Some(url), ..Default::default() }.save(&c.cloudflare_file).unwrap();
         c
     }
 

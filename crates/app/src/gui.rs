@@ -659,7 +659,7 @@ impl GuiApp {
             let mut remove = None;
             for (n, i) in p.items.iter_mut().enumerate() {
                 ui.separator();
-                let made: Vec<_> = i.results.values().filter_map(|id| assets.iter().find(|a| a.id == *id)).collect();
+                let made: Vec<_> = i.ordered().into_iter().filter_map(|id| assets.iter().find(|a| a.id == id)).collect();
                 ui.horizontal(|ui| {
                     let kind = match i.kind { Kind::Object => "obiekt", Kind::Variants => "wersje", Kind::Animation => "animacja", Kind::Tileset => "kafelki mapy" };
                     ui.strong(format!("{} ({kind}{})", i.name, if i.source.is_empty() { String::new() } else { format!(" z: {}", i.source) }));
@@ -828,6 +828,20 @@ impl GuiApp {
                 self.cache = Cache::load(&self.core);
             }
         });
+        ui.horizontal(|ui| {
+            let mut limit = self.account.limit();
+            ui.label("dzienny limit jednostek (darmowe jest 10 000)");
+            if ui.add(egui::DragValue::new(&mut limit).range(0..=1_000_000).speed(100)).changed() {
+                self.account.daily_limit = Some(limit);
+            }
+            if let Some(a) = crate::cloud::Account::load(&self.core.cfg.cloudflare_file) {
+                ui.label(format!("dziś zużyte przez ten program: {:.0} z {}", a.used_today(), a.limit()));
+            }
+        });
+        if self.account.limit() > 10_000 {
+            ui.colored_label(egui::Color32::YELLOW, "Powyżej 10 000 na płatnym planie Cloudflare nalicza opłaty.");
+        }
+        ui.label("Zmiana limitu działa po naciśnięciu „Zapisz konto”.");
         ui.label(&self.account_status);
         ui.separator();
         ui.heading("Profil stylu projektu");

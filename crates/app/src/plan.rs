@@ -63,6 +63,11 @@ impl Item {
         if self.kind == Kind::Variants { self.variants.clone() } else { vec![MAIN.into()] }
     }
 
+    /// Gotowe zasoby w kolejności z planu (poziom 2 przed 3).
+    pub fn ordered(&self) -> Vec<String> {
+        self.keys().iter().filter_map(|k| self.results.get(k).cloned()).collect()
+    }
+
     /// Ile obrazów trzeba zrobić, do paska postępu.
     fn images(&self) -> u32 {
         match self.kind {
@@ -120,8 +125,8 @@ const QUESTION: &str = r#"You plan the graphics for a video game. Read the descr
 style: the art style in 4 to 8 words, for example "hand-painted fantasy cartoon, bold outlines". No camera view.
 objects: every character, enemy, building and item that the description names, each one once. Add others only when the game cannot work without them.
 - name: short, lower case, underscores.
-- looks: 10 to 25 words about what can be seen: body or shape, materials, colours, clothing, what it holds. Describe level 1. No style, no view, no actions, no game rules, never write what is missing.
-- levels: when the description says that a thing has levels or can be upgraded, two texts for that thing: what is visibly added at level 2 and at level 3. Enemies and other things: an empty list.
+- looks: 10 to 25 words about what can be seen: body or shape, materials, colours, clothing, what it holds. Describe level 1. Write a tower as a tall building with walls and a roof or a platform at the top, for example "tall round tower of grey stone, narrow arrow slits, wooden platform with a red banner". No style, no view, no actions, no game rules, never write what is missing.
+- levels: when the description says that a thing has levels or can be upgraded, two texts for that thing: what is visibly added to it at level 2 and at level 3, for example "adds a second storey and iron bands". It stays the same thing. Enemies and other things: an empty list.
 - moves: every movement that the description names for a character: walk, run, attack. Enemies that march need walk, fighters need attack. Empty for buildings and items.
 - weapon: what a character fights with, for example "a wooden club", or an empty text.
 maps: the ground of the map, never listed among objects. kind path is a road on the ground, kind terrain is the edge between two grounds, such as grass and water. ground and over are plain materials, for example "short green grass" and "dry brown dirt".
@@ -224,7 +229,10 @@ fn items_from(d: Draft) -> (Vec<Item>, Vec<String>) {
                 }
             };
             let looped = (m == "attack").then_some(false);
-            sets.push(Item { name: format!("{name}_{m}"), kind: Kind::Animation, source: name.clone(), motion, looped, ..Default::default() });
+            // bez tego w próbie sztylet znikał z części klatek chodu
+            let weapon = o.weapon.trim().trim_end_matches('.');
+            let keep = if is_hand_weapon(weapon) { format!("{weapon} in the hand") } else { String::new() };
+            sets.push(Item { name: format!("{name}_{m}"), kind: Kind::Animation, source: name.clone(), motion, keep, looped, ..Default::default() });
         }
     }
     let mut seen = vec![];
@@ -375,7 +383,7 @@ impl Core {
                 (l, _) if l < i.keys().len() => "partial",
                 _ => "todo",
             };
-            let assets: Vec<Asset> = i.results.values().filter_map(|id| self.get_asset(id)).collect();
+            let assets: Vec<Asset> = i.ordered().iter().filter_map(|id| self.get_asset(id)).collect();
             let issues: Vec<&String> = assets.iter().filter_map(|a| a.quality.as_ref()).flat_map(|q| &q.issues).collect();
             let mut v = json!(i);
             v["status"] = status.into();
@@ -510,6 +518,7 @@ mod tests {
         assert_eq!(v[0].prompt, "stone tower with red roof, whole building, seen slightly from above");
         assert_eq!(v[4].variants, ["adds a wooden rack", "adds a stone platform"]);
         assert_eq!((v[6].motion.as_str(), v[6].looped), ("swinging a wooden club", Some(false)));
+        assert_eq!(v[5].keep, "a wooden club in the hand");
         assert_eq!(notes.len(), 1, "atak smoka nie pasuje do gotowych póz");
     }
 

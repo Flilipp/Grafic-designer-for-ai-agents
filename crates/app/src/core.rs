@@ -434,10 +434,10 @@ struct Store {
 }
 
 /// Blokada między procesami: plik tworzony atomowo (`create_new`). Zapomniana blokada starsza niż 30 s jest usuwana.
-struct FileLock(PathBuf);
+pub(crate) struct FileLock(PathBuf);
 
 impl FileLock {
-    fn acquire(path: &Path) -> Result<FileLock, String> {
+    pub(crate) fn acquire(path: &Path) -> Result<FileLock, String> {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         loop {
             match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
@@ -608,6 +608,8 @@ impl Core {
             // kto sprawdza zgodność z opisem i układa plan gry: local, cloudflare albo null
             "assistant": crate::assistant::Assistant::engine(&self.cfg),
             "cloudflare_api": models.iter().any(|m| m.is_cloud()),
+            // zużycie dzisiaj i limit, na którym program sam się zatrzyma (darmowy przydział to 10 000)
+            "cloudflare_usage": crate::cloud::Account::load(&self.cfg.cloudflare_file).map(|a| json!({"used": a.used_today().round(), "limit": a.limit()})),
             "jobs_active": self.jobs.list().iter().filter(|j| matches!(j.status, crate::jobs::Status::Queued | crate::jobs::Status::Running)).count(),
             "sd_server": { "enabled": self.cfg.use_sd_server, "available": self.sd_server_available(), "idle_unload_secs": self.cfg.sd_server_idle_secs },
             "queue_pending": self.pending.load(Ordering::SeqCst),
@@ -1179,7 +1181,7 @@ impl Core {
             }
         }
 
-        let seed = match req.seed {
+        let mut seed = match req.seed {
             Some(s) if s >= 0 => s,
             // brak lub ujemny seed: losujemy sami, żeby w manifeście został powtarzalny seed (sd losowałby po cichu)
             _ => std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos() as i64 % 2_000_000_000,
@@ -1250,7 +1252,8 @@ impl Core {
                 ref_images.push(i);
             }
             let t = std::time::Instant::now();
-            let saved = account.image(&common::parse_lora_tags(&prompt).0, w, h, seed, &ref_images).and_then(|img| {
+            let saved = account.image(&common::parse_lora_tags(&prompt).0, w, h, seed, &ref_images).and_then(|(img, used)| {
+                seed = used;
                 // API nie robi tekstur bez szwów samo
                 let img = if tileable { crate::postprocess::seamless(&img) } else { img };
                 std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;

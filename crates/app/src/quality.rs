@@ -121,7 +121,17 @@ pub fn check_variant(src: &RgbaImage, new: &RgbaImage, new_view: bool) -> Verdic
 pub fn palette_gap(a: &RgbaImage, b: &RgbaImage) -> f32 {
     let hist = |i: &RgbaImage| {
         let mut h = [0f32; 125];
-        i.pixels().filter(|p| p.0[3] > 128).for_each(|p| h[(0..3).fold(0, |k, c| k * 5 + p.0[c] as usize * 5 / 256)] += 1.0);
+        // kolor dzieli się między sąsiednie przedziały: przy sztywnych granicach płasko malowana postać o odcień
+        // jaśniejsza dawała różnicę 0,49 (próba z API z 2026-12-28), a tak daje 0,28
+        for p in i.pixels().filter(|p| p.0[3] > 128) {
+            let at = [0, 1, 2].map(|c| p.0[c] as f32 / 255.0 * 4.0);
+            let low = at.map(|x| (x as usize).min(3));
+            for k in 0..8usize {
+                let up = [k >> 2 & 1, k >> 1 & 1, k & 1];
+                let part = |c: usize| if up[c] == 1 { at[c] - low[c] as f32 } else { 1.0 - at[c] + low[c] as f32 };
+                h[(0..3).fold(0, |n, c| n * 5 + low[c] + up[c])] += part(0) * part(1) * part(2);
+            }
+        }
         let n = h.iter().sum::<f32>().max(1.0);
         h.map(|x| x / n)
     };
@@ -132,7 +142,7 @@ pub fn palette_gap(a: &RgbaImage, b: &RgbaImage) -> f32 {
 /// `calm`: ruch z natury drobny (np. oddychanie), więc wystarczy, że klatki nie są identyczne.
 pub fn check_pose(source: &RgbaImage, previous: Option<&RgbaImage>, img: &RgbaImage, calm: bool) -> Verdict {
     let mut v = Verdict::default();
-    // dobre pozy w próbie miały 0,08..0,11, inny skin tego samego obiektu 0,75
+    // dobre pozy w próbach miały do 0,30, inny skin tego samego obiektu 0,66
     let gap = palette_gap(source, img);
     if gap > 0.35 {
         v.add(format!("postać ma inne kolory niż we wzorcu (różnica {:.0}%)", gap * 100.0), 1.0 + gap);

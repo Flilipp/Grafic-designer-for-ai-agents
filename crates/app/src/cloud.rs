@@ -17,6 +17,14 @@ pub const LIMIT: &str = "[limit]";
 /// API przyjmuje obrazy wzorcowe mniejsze niż 512x512.
 const MAX_REFERENCE: u32 = 504;
 const MAX_REFERENCES: usize = 4;
+/// Darmowy przydział to 10 000 jednostek ("neuronów") dziennie. Na płatnym planie nadwyżka jest doliczana do rachunku,
+/// a API nie mówi, jaki to plan, więc program sam zatrzymuje się wcześniej.
+pub const DAILY_LIMIT: u32 = 9000;
+/// Ceny z https://developers.cloudflare.com/workers-ai/platform/pricing/ (2026-12): za megapiksel wyniku i wzorca.
+const COST_OUT: f64 = 104.2;
+const COST_REF: f64 = 21.48;
+/// Zapas na jedno pytanie do modelu językowego; po odpowiedzi liczy się podane zużycie.
+const COST_CHAT: f64 = 60.0;
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(default)]
@@ -26,6 +34,23 @@ pub struct Account {
     /// inny adres API, np. własny pośrednik
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// najwyższe dzienne zużycie; brak = `DAILY_LIMIT`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_limit: Option<u32>,
+    /// skąd wczytano dane; obok leży licznik zużycia
+    #[serde(skip)]
+    pub file: std::path::PathBuf,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Usage {
+    /// dzień UTC liczony od 1970 r., bo wtedy odnawia się limit
+    day: u64,
+    neurons: f64,
+}
+
+fn today() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() / 86400
 }
 
 /// Klucz nie może trafić do dziennika ani komunikatu.
@@ -44,6 +69,7 @@ impl Account {
             (a.account_id, a.token) = (id, token);
         }
         (a.account_id, a.token) = (a.account_id.trim().into(), a.token.trim().into());
+        a.file = file.to_path_buf();
         // numer konta trafia do adresu
         let ok = !a.token.is_empty() && !a.account_id.is_empty() && a.account_id.chars().all(|c| c.is_ascii_alphanumeric());
         ok.then_some(a)
@@ -63,16 +89,47 @@ impl Account {
         std::fs::write(file, serde_json::to_string_pretty(self).unwrap()).map_err(|e| e.to_string())
     }
 
+    /// Zużycie tego programu od północy UTC. Innych programów na tym samym koncie nie widać.
+    pub fn used_today(&self) -> f64 {
+        let u: Usage = std::fs::read_to_string(self.usage_file()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+        if u.day == today() { u.neurons } else { 0.0 }
+    }
+
+    pub fn limit(&self) -> u32 {
+        self.daily_limit.unwrap_or(DAILY_LIMIT)
+    }
+
+    fn usage_file(&self) -> std::path::PathBuf {
+        self.file.with_file_name("cloudflare-usage.json")
+    }
+
+    /// Dopisuje koszt przed wysłaniem (ujemny = zwrot nadwyżki). Bez zapisanego licznika nic nie wychodzi do API,
+    /// bo program nie wiedziałby, kiedy przestać.
+    fn charge(&self, cost: f64) -> Result<(), String> {
+        let _lock = crate::core::FileLock::acquire(&self.file.with_file_name("cloudflare-usage.lock"))?;
+        let used = self.used_today();
+        if cost > 0.0 && used + cost > self.limit() as f64 {
+            return Err(format!("{LIMIT} program zatrzymał się na dziennym limicie {} jednostek API (zużyte {used:.0}), żeby nie naliczyć opłat; licznik zeruje się o północy UTC", self.limit()));
+        }
+        let u = Usage { day: today(), neurons: (used + cost).max(0.0) };
+        std::fs::write(self.usage_file(), serde_json::to_string(&u).unwrap()).map_err(|e| format!("nie można zapisać licznika zużycia API: {e}"))
+    }
+
     fn base(&self) -> String {
         format!("{}/accounts/{}/ai", self.url.as_deref().unwrap_or("https://api.cloudflare.com/client/v4").trim_end_matches('/'), self.account_id)
     }
 
-    pub fn chat_url(&self) -> String {
-        format!("{}/v1/chat/completions", self.base())
+    pub fn chat(&self, body: &Value) -> Result<Value, String> {
+        self.charge(COST_CHAT)?;
+        let v = self.post(&format!("{}/v1/chat/completions", self.base()), "application/json", body.to_string().as_bytes(), Duration::from_secs(180))?;
+        if let Some(n) = v["usage"]["neurons"].as_f64() {
+            self.charge(n - COST_CHAT)?;
+        }
+        Ok(v)
     }
 
     /// Wysyła żądanie; chwilowe przeciążenie ponawia, resztę błędów zamienia na zrozumiały opis.
-    pub fn post(&self, url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Result<Value, String> {
+    fn post(&self, url: &str, content_type: &str, body: &[u8], timeout: Duration) -> Result<Value, String> {
         // systemowy pośrednik nie dotyczy własnego adresu http, np. w sieci lokalnej
         let agent = ureq::AgentBuilder::new().timeout(timeout).try_proxy_from_env(url.starts_with("https://")).build();
         let mut tries = 0;
@@ -98,16 +155,35 @@ impl Account {
     }
 
     /// Obraz w rozdzielczości `w` x `h`. Kroków jest zawsze 4, tyle ustala API.
-    pub fn image(&self, prompt: &str, w: u32, h: u32, seed: i64, references: &[String]) -> Result<image::RgbImage, String> {
+    /// Filtr treści API odrzuca czasem zwykłe postacie (w próbie: ork bez koszuli), a inny seed zwykle przechodzi,
+    /// dlatego zwracany jest też seed, z którego obraz naprawdę powstał.
+    pub fn image(&self, prompt: &str, w: u32, h: u32, seed: i64, references: &[String]) -> Result<(image::RgbImage, i64), String> {
+        let mut seed = seed;
+        for i in 1.. {
+            match self.image_once(prompt, w, h, seed, references) {
+                Err(e) if e.contains("flagged") && i < 3 => seed = crate::quality::seed_for(seed, i),
+                Err(e) if e.contains("flagged") => return Err(format!("filtr treści API Cloudflare odrzucił obraz {i} razy; zmień opis (np. dodaj ubranie, usuń krew). {e}")),
+                r => return r.map(|img| (img, seed)),
+            }
+        }
+        unreachable!()
+    }
+
+    fn image_once(&self, prompt: &str, w: u32, h: u32, seed: i64, references: &[String]) -> Result<image::RgbImage, String> {
         let (aw, ah) = api_size(w, h)?;
         let mut form = Form::new();
         form.text("prompt", prompt);
         form.text("width", &aw.to_string());
         form.text("height", &ah.to_string());
         form.text("seed", &seed.to_string());
+        let mut cost = COST_OUT * (aw as f64 * ah as f64 / 1048576.0).ceil();
         for (i, r) in references.iter().take(MAX_REFERENCES).enumerate() {
-            form.png(&format!("input_image_{i}"), &reference(r)?);
+            let (png, mpx) = reference(r)?;
+            cost += COST_REF * mpx;
+            form.png(&format!("input_image_{i}"), &png);
         }
+        // nieudane żądanie też zostaje w liczniku: nie wiadomo, czy API je policzyło
+        self.charge(cost)?;
         let (content_type, body) = form.finish();
         let v = self.post(&format!("{}/run/{IMAGE_MODEL}", self.base()), &content_type, &body, Duration::from_secs(180))?;
         let b64 = v["result"]["image"].as_str().or(v["image"].as_str()).ok_or("API Cloudflare nie zwróciło obrazu")?;
@@ -161,13 +237,14 @@ fn api_size(w: u32, h: u32) -> Result<(u32, u32), String> {
     Ok((aw, ah))
 }
 
-fn reference(path: &str) -> Result<Vec<u8>, String> {
+/// PNG i wielkość w megapikselach.
+fn reference(path: &str) -> Result<(Vec<u8>, f64), String> {
     let img = image::open(path).map_err(|e| format!("{path}: {e}"))?.to_rgb8();
     let img = image::DynamicImage::ImageRgb8(img);
     let img = if img.width().max(img.height()) > MAX_REFERENCE { img.resize(MAX_REFERENCE, MAX_REFERENCE, image::imageops::FilterType::Lanczos3) } else { img };
     let mut out = std::io::Cursor::new(Vec::new());
     img.write_to(&mut out, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-    Ok(out.into_inner())
+    Ok((out.into_inner(), img.width() as f64 * img.height() as f64 / 1048576.0))
 }
 
 /// Formularz multipart/form-data.
@@ -244,7 +321,38 @@ mod tests {
     use super::*;
 
     fn account(url: String) -> Account {
-        Account { account_id: "abc123".into(), token: "tajny".into(), url: Some(url) }
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("truchan-cloud-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Account { account_id: "abc123".into(), token: "tajny".into(), url: Some(url), file: dir.join("cloudflare.json"), ..Default::default() }
+    }
+
+    #[test]
+    fn program_stops_before_the_free_allowance_ends() {
+        let (url, h) = fake::serve(vec![(200, format!("{{\"result\":{{\"image\":\"{}\"}}}}", png(1024, 1024))), (200, r#"{"choices":[],"usage":{"neurons":4.5}}"#.into())]);
+        let mut a = account(url);
+        a.daily_limit = Some(200);
+        a.image("x", 512, 512, 1, &[]).unwrap();
+        a.chat(&serde_json::json!({})).unwrap();
+        h.join().unwrap();
+        assert!((a.used_today() - 108.7).abs() < 0.01, "obraz i prawdziwe zużycie pytania: {}", a.used_today());
+        // serwer już nie działa: gdyby żądanie wyszło, błąd mówiłby o połączeniu
+        let e = a.image("x", 512, 512, 1, &[]).unwrap_err();
+        assert!(e.starts_with(LIMIT) && e.contains("opłat"), "{e}");
+        std::fs::write(a.usage_file(), format!("{{\"day\":{},\"neurons\":9000}}", today() - 1)).unwrap();
+        assert_eq!(a.used_today(), 0.0, "nowy dzień zaczyna od zera");
+    }
+
+    #[test]
+    fn flagged_picture_is_tried_with_another_seed() {
+        let flagged = (400, r#"{"errors":[{"code":3030,"message":"Your output has been flagged."}]}"#.to_string());
+        let (url, h) = fake::serve(vec![flagged, (200, format!("{{\"result\":{{\"image\":\"{}\"}}}}", png(1024, 1024)))]);
+        let a = account(url);
+        let (_, seed) = a.image("an orc", 512, 512, 7, &[]).unwrap();
+        assert!(seed != 7 && a.used_today() > 208.0, "obie próby są policzone");
+        h.join().unwrap();
     }
 
     fn png(w: u32, h: u32) -> String {
@@ -258,7 +366,7 @@ mod tests {
         let (url, h) = fake::serve(vec![(200, format!("{{\"result\":{{\"image\":\"{}\"}},\"success\":true}}", png(1024, 1024)))]);
         let f = std::env::temp_dir().join(format!("truchan-ref-{}.png", std::process::id()));
         image::RgbImage::new(1024, 700).save(&f).unwrap();
-        let img = account(url).image("a goblin", 512, 512, 7, &[f.to_string_lossy().into_owned()]).unwrap();
+        let (img, _) = account(url).image("a goblin", 512, 512, 7, &[f.to_string_lossy().into_owned()]).unwrap();
         assert_eq!(img.dimensions(), (512, 512), "wynik ma zamówiony rozmiar");
         let (head, body) = h.join().unwrap().remove(0);
         assert!(head.starts_with("POST /accounts/abc123/ai/run/@cf/black-forest-labs/flux-2-klein-4b ") && head.contains("Bearer tajny"), "{head}");
@@ -297,8 +405,8 @@ mod tests {
     #[test]
     fn account_is_saved_checked_and_removed() {
         let f = std::env::temp_dir().join(format!("truchan-cf-{}.json", std::process::id()));
-        assert!(Account { account_id: "../x".into(), token: "t".into(), url: None }.save(&f).is_err());
-        Account { account_id: " abc ".into(), token: "t\n".into(), url: None }.save(&f).unwrap();
+        assert!(Account { account_id: "../x".into(), token: "t".into(), ..Default::default() }.save(&f).is_err());
+        Account { account_id: " abc ".into(), token: "t\n".into(), ..Default::default() }.save(&f).unwrap();
         let a = Account::load(&f).unwrap();
         assert_eq!((a.account_id.as_str(), a.token.as_str()), ("abc", "t"));
         Account::default().save(&f).unwrap();
