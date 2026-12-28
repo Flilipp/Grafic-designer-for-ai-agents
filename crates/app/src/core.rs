@@ -13,7 +13,7 @@ use std::time::Duration;
 
 // ---------- Job Object: zabicie workera zabija też jego potomków (sd.exe, python) ----------
 
-mod job {
+pub(crate) mod job {
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -149,12 +149,24 @@ impl Worker {
         }
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            if crate::jobs::cancelled() {
+                self.kill(); // razem z trwającym sd-cli albo pythonem
+                return err("cancelled", crate::jobs::CANCELLED.into());
+            }
             let left = deadline.saturating_duration_since(std::time::Instant::now());
-            match rx.recv_timeout(left) {
+            match rx.recv_timeout(left.min(Duration::from_millis(200))) {
                 Ok(l) => match serde_json::from_str::<Response>(&l) {
                     Ok(r) if r.id == id => return r.outcome,
-                    _ => continue,
+                    Ok(_) => continue,
+                    Err(_) => {
+                        if let Ok(p) = serde_json::from_str::<Progress>(&l) {
+                            if p.id == id {
+                                crate::jobs::inner(p.step, p.steps);
+                            }
+                        }
+                    }
                 },
+                Err(mpsc::RecvTimeoutError::Timeout) if std::time::Instant::now() < deadline => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     self.kill();
                     return err("timeout", "worker nie odpowiedział w czasie i został zrestartowany".into());
@@ -234,6 +246,12 @@ pub struct ModelInfo {
     pub size_mb: u64,
 }
 
+impl ModelInfo {
+    pub fn is_cloud(&self) -> bool {
+        self.path.starts_with(crate::cloud::PREFIX)
+    }
+}
+
 #[derive(Deserialize, Default, Clone, Debug)]
 #[serde(default)]
 pub struct GenRequest {
@@ -262,6 +280,12 @@ pub struct GenRequest {
     /// 1..5: ile razy ponowić z innym seedem, gdy kontrola jakości wykryje wadę (tylko z `transparent`);
     /// domyślnie 2, a przy podanym seedzie 1
     pub attempts: Option<u32>,
+    /// cechy, które muszą być widoczne, po angielsku, np. "holding a wooden club"; brak = model sam wybierze je z opisu,
+    /// pusta lista = bez sprawdzania zgodności
+    pub checks: Option<Vec<String>>,
+    /// tekst, z którego wybrać cechy, gdy `prompt` jest poleceniem edycji
+    #[serde(skip)]
+    pub check_text: Option<String>,
 }
 
 #[derive(Deserialize, Default, Clone, Debug)]
@@ -314,6 +338,8 @@ pub struct Core {
     manifest: Mutex<Store>,
     pending: AtomicUsize,
     counter: AtomicU64,
+    pub jobs: crate::jobs::Jobs,
+    pub assistant: crate::assistant::Assistant,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -449,6 +475,8 @@ impl Core {
             manifest: Mutex::new(Store { items: Vec::new(), stamp: None }),
             pending: AtomicUsize::new(0),
             counter: AtomicU64::new(0),
+            jobs: Default::default(),
+            assistant: Default::default(),
         };
         core.sweep_empty_asset_dirs();
         core
@@ -522,7 +550,15 @@ impl Core {
 
     pub fn call_worker(&self, job: Job, timeout: Duration) -> Outcome {
         self.pending.fetch_add(1, Ordering::SeqCst);
-        let r = self.worker.lock().unwrap().call(job, timeout);
+        // czekanie na wolnego workera też da się przerwać
+        let r = loop {
+            match self.worker.try_lock() {
+                Ok(mut w) => break w.call(job, timeout),
+                Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner().call(job, timeout),
+                Err(std::sync::TryLockError::WouldBlock) if crate::jobs::cancelled() => break Outcome::Error { kind: "cancelled".into(), message: crate::jobs::CANCELLED.into() },
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(30)),
+            }
+        };
         self.pending.fetch_sub(1, Ordering::SeqCst);
         r
     }
@@ -552,7 +588,11 @@ impl Core {
                 }
             }
         }
-        v.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        if crate::cloud::Account::load(&self.cfg.cloudflare_file).is_some() {
+            v.push(ModelInfo { name: crate::cloud::IMAGE_NAME.into(), path: format!("{}{}", crate::cloud::PREFIX, crate::cloud::IMAGE_MODEL), kind: "checkpoint".into(), size_mb: 0 });
+        }
+        // model przez API na końcu: gdy ten sam jest na dysku, pierwszeństwo ma lokalny
+        v.sort_by(|a, b| (&a.kind, a.is_cloud(), &a.name).cmp(&(&b.kind, b.is_cloud(), &b.name)));
         v
     }
 
@@ -565,6 +605,10 @@ impl Core {
             "worker_exe_exists": self.cfg.worker_exe.is_file(),
             "animation_ready": self.animation_ready(),
             "model3d_ready": self.model3d_ready(),
+            // kto sprawdza zgodność z opisem i układa plan gry: local, cloudflare albo null
+            "assistant": crate::assistant::Assistant::engine(&self.cfg),
+            "cloudflare_api": models.iter().any(|m| m.is_cloud()),
+            "jobs_active": self.jobs.list().iter().filter(|j| matches!(j.status, crate::jobs::Status::Queued | crate::jobs::Status::Running)).count(),
             "sd_server": { "enabled": self.cfg.use_sd_server, "available": self.sd_server_available(), "idle_unload_secs": self.cfg.sd_server_idle_secs },
             "queue_pending": self.pending.load(Ordering::SeqCst),
             "assets_in_manifest": self.read(|m| m.len()),
@@ -924,7 +968,11 @@ impl Core {
     /// Generacja z kontrolą jakości: obiekt bez tła, który wyszedł ucięty albo podwójny, jest robiony ponownie.
     pub fn generate(&self, req: GenRequest) -> Result<GenReply, String> {
         let attempts = attempts_or(req.attempts, req.seed)?;
-        self.generate_checked(req, attempts, |_, _| Default::default(), |_, _| ())
+        crate::jobs::expect(1);
+        crate::jobs::step(req.prompt.chars().take(80).collect::<String>());
+        let r = self.generate_checked(req, attempts, |_, _| Default::default(), |_, _| ())?;
+        crate::jobs::advance();
+        Ok(r)
     }
 
     /// `check` dokłada własne wymagania, `adjust` zmienia zlecenie przed kolejną próbą (numer od 1).
@@ -937,6 +985,32 @@ impl Core {
     ) -> Result<GenReply, String> {
         use crate::quality;
         let mut secs = 0.0;
+        // Cechy z opisu wybieramy raz, przy pierwszej próbie. Awaria modelu sprawdzającego nie może zepsuć generacji.
+        let (claims, trouble) = (std::cell::OnceCell::<Vec<String>>::new(), std::cell::RefCell::new(None::<String>));
+        let describe = |img: &image::RgbaImage| -> quality::Verdict {
+            let mut v = quality::Verdict::default();
+            if crate::assistant::Assistant::engine(&self.cfg).is_none() || trouble.borrow().is_some() || crate::jobs::cancelled() {
+                return v;
+            }
+            let run = || -> Result<Vec<String>, String> {
+                let claims = match claims.get() {
+                    Some(c) => c,
+                    None => {
+                        let c = match &req.checks {
+                            Some(c) => c.iter().map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect(),
+                            None => self.assistant.claims(&self.cfg, req.check_text.as_deref().unwrap_or(&req.prompt))?,
+                        };
+                        claims.get_or_init(|| c)
+                    }
+                };
+                if claims.is_empty() { Ok(vec![]) } else { Ok(self.assistant.look(&self.cfg, img, claims)?.missing) }
+            };
+            match run() {
+                Ok(missing) => missing.iter().for_each(|m| v.add(format!("obraz nie zgadza się z opisem, brakuje: {m}"), 1.0)),
+                Err(e) => *trouble.borrow_mut() = Some(e),
+            }
+            v
+        };
         let run = |i: u32| {
             let mut r = req.clone();
             if i > 0 {
@@ -948,17 +1022,24 @@ impl Core {
             let mut v = quality::Verdict::default();
             if out.asset.transparent {
                 let img = image::open(&out.asset.image_path).map_err(|e| e.to_string())?.to_rgba8();
-                v = quality::check_object(&img).join(check(&out.asset, &img));
+                v = quality::check_object(&img).join(check(&out.asset, &img)).join(describe(&img));
             } else if req.transparent == Some(true) && !out.warnings.is_empty() && !req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture")) {
                 v.add("nie udało się wyciąć tła".into(), 5.0);
+            } else {
+                v = describe(&image::open(&out.asset.image_path).map_err(|e| e.to_string())?.to_rgba8());
             }
             Ok((out, v))
         };
-        let (mut out, q) = quality::best_of(attempts, run, |r: GenReply| {
+        let (mut out, mut q) = quality::best_of(attempts, run, |r: GenReply| {
             let _ = self.delete_asset(&r.asset.id);
         })?;
         out.secs = secs;
-        if req.transparent == Some(true) {
+        if let Some(e) = trouble.take() {
+            out.warnings.push(format!("nie sprawdzono zgodności z opisem: {e}"));
+        } else {
+            q.checked = claims.into_inner().unwrap_or_default();
+        }
+        if req.transparent == Some(true) || !q.checked.is_empty() {
             out.warnings.extend(q.issues.iter().map(|i| format!("kontrola jakości (prób: {}): {i}", q.attempts)));
             out.asset = self.update_asset(&out.asset.id, |a| a.quality = Some(q))?;
         }
@@ -969,6 +1050,7 @@ impl Core {
         if req.prompt.trim().is_empty() {
             return Err("prompt jest pusty".into());
         }
+        crate::jobs::check()?;
         let mut warnings = Vec::new();
         let mut references = req.references.clone();
         // "subject" (ten sam obiekt) to osobny mechanizm modeli edycyjnych, nie obraz startowy
@@ -1001,9 +1083,11 @@ impl Core {
                     )
                 })?,
         };
+        let cloud = if model.is_cloud() { crate::cloud::Account::load(&self.cfg.cloudflare_file) } else { None };
         let sd_exe = self
             .hw
             .sd_exe(&self.cfg.bin_dir)
+            .or(cloud.is_some().then(PathBuf::new))
             .ok_or_else(|| {
                 format!(
                     "brak sd.exe w {} (uruchom fetch-binaries.ps1; katalog domowy aplikacji: {})",
@@ -1118,7 +1202,7 @@ impl Core {
                     warnings.push("IP-Adapter nie jest wspierany przez sd.cpp: tryb 'style' wykonano jako img2img o niskiej sile".into());
                 }
                 "canny" | "depth" | "structure" => {
-                    if model.path.to_lowercase().ends_with(".gguf") {
+                    if model.path.to_lowercase().ends_with(".gguf") || cloud.is_some() {
                         return Err("ControlNet działa tylko z checkpointami SD 1.5/SDXL (.safetensors), nie z FLUX; podaj parametr model".into());
                     }
                     let want = if r.mode == "structure" { "" } else { r.mode.as_str() };
@@ -1155,38 +1239,63 @@ impl Core {
             }
         }
         let lora_dir = self.cfg.models_dir.join("loras");
+        let tileable = req.tileable.unwrap_or_else(|| req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture")));
 
-        let job = Job::Gen(GenJob {
-            sd_exe: sd_exe.to_string_lossy().into_owned(),
-            model_args: self.model_args(model)?,
-            profile_args: self.hw.profile_args(),
-            prompt: prompt.clone(),
-            negative: negative.clone(),
-            width: w,
-            height: h,
-            steps,
-            cfg,
-            seed,
-            init_image,
-            strength,
-            ref_images,
-            lora_dir: lora_dir.is_dir().then(|| lora_dir.to_string_lossy().into_owned()),
-            out_path: image_path.to_string_lossy().into_owned(),
-            timeout_secs: 900,
-            control_net: control.as_ref().map(|c| c.0.clone()),
-            control_image: control.as_ref().map(|c| c.1.clone()),
-            control_strength: control.as_ref().map_or(0.0, |c| c.2),
-            control_type: control.as_ref().and_then(|c| c.3.clone()),
-            use_server: self.cfg.use_sd_server,
-            server_idle_secs: self.cfg.sd_server_idle_secs,
-            hires_scale: req.hires_scale,
-            hires_strength: req.hires_strength.unwrap_or(0.4).clamp(0.05, 1.0),
-            tileable: req.tileable.unwrap_or_else(|| req.style.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("texture"))),
-            ..Default::default()
-        });
-        let (secs, it_per_s, engine) = match self.call_worker(job, Duration::from_secs(960)) {
+        let outcome = if let Some(account) = cloud {
+            if req.hires_scale.is_some() {
+                return Err("hires_scale nie działa przez API; podaj większe width/height (do 1920)".into());
+            }
+            if let Some(i) = init_image {
+                warnings.push("API nie zna siły zmian (strength): obraz posłużył jako wzorzec obiektu".into());
+                ref_images.push(i);
+            }
+            let t = std::time::Instant::now();
+            let saved = account.image(&common::parse_lora_tags(&prompt).0, w, h, seed, &ref_images).and_then(|img| {
+                // API nie robi tekstur bez szwów samo
+                let img = if tileable { crate::postprocess::seamless(&img) } else { img };
+                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+                img.save(&image_path).map_err(|e| e.to_string())
+            });
+            match saved {
+                Ok(()) => Outcome::Done { out_path: String::new(), secs: t.elapsed().as_secs_f32(), it_per_s: None, engine: "cloudflare".into() },
+                Err(message) => Outcome::Error { kind: "api".into(), message },
+            }
+        } else {
+            self.call_worker(Job::Gen(GenJob {
+                sd_exe: sd_exe.to_string_lossy().into_owned(),
+                model_args: self.model_args(model)?,
+                profile_args: self.hw.profile_args(),
+                prompt: prompt.clone(),
+                negative: negative.clone(),
+                width: w,
+                height: h,
+                steps,
+                cfg,
+                seed,
+                init_image,
+                strength,
+                ref_images,
+                lora_dir: lora_dir.is_dir().then(|| lora_dir.to_string_lossy().into_owned()),
+                out_path: image_path.to_string_lossy().into_owned(),
+                timeout_secs: 900,
+                control_net: control.as_ref().map(|c| c.0.clone()),
+                control_image: control.as_ref().map(|c| c.1.clone()),
+                control_strength: control.as_ref().map_or(0.0, |c| c.2),
+                control_type: control.as_ref().and_then(|c| c.3.clone()),
+                use_server: self.cfg.use_sd_server,
+                server_idle_secs: self.cfg.sd_server_idle_secs,
+                hires_scale: req.hires_scale,
+                hires_strength: req.hires_strength.unwrap_or(0.4).clamp(0.05, 1.0),
+                tileable,
+                ..Default::default()
+            }), Duration::from_secs(960))
+        };
+        let (secs, it_per_s, engine) = match outcome {
             Outcome::Done { secs, it_per_s, engine, .. } => (secs, it_per_s, engine),
-            Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
+            Outcome::Error { kind, message } => {
+                let _ = std::fs::remove_dir_all(&dir); // zostałby w nim sam obraz wzorcowy
+                return Err(format!("[{kind}] {message}"));
+            }
             _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
 

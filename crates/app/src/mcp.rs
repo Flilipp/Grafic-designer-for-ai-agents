@@ -1,5 +1,6 @@
 //! Serwer MCP (JSON-RPC 2.0): stdio oraz HTTP (POST /mcp i legacy SSE: GET /sse + POST /messages).
 use crate::core::{Core, GenRequest};
+use crate::jobs;
 use base64::Engine;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -8,7 +9,7 @@ pub fn tools() -> Value {
     let refs = json!({"type":"array","description":"Obrazy referencyjne (używany jest pierwszy)","items":{"type":"object",
         "properties":{"path":{"type":"string"},"mode":{"type":"string","enum":["img2img","style","canny","depth","structure","subject"],"description":"subject = zachowaj ten sam obiekt (FLUX.2 klein; można podać kilka obrazów); style = img2img o niskiej sile (brak IP-Adapter); canny/depth/structure = ControlNet (model w models/controlnet; obraz referencyjny musi być gotową mapą krawędzi/głębi)"},"strength":{"type":"number","minimum":0,"maximum":1}},
         "required":["path"]}});
-    json!([
+    let basic = json!([
       {"name":"generate_asset","description":"Generuje obraz z promptu i opcjonalnych referencji. mode=auto zwraca szybki szkic (512px) z podpowiedzią kolejnego kroku; final = pełna rozdzielczość. Wywołanie trwa od sekund do minut.",
        "inputSchema":{"type":"object","properties":{
          "prompt":{"type":"string"},"negative":{"type":"string"},
@@ -17,7 +18,7 @@ pub fn tools() -> Value {
          "width":{"type":"integer"},"height":{"type":"integer"},"seed":{"type":"integer"},"steps":{"type":"integer"},"transparent":{"type":"boolean","description":"wynik bez tła: PNG RGBA z wyciętym obiektem (model segmentacji ISNet). Do pojedynczych obiektów, postaci, ikon i sprite'ów; oryginał z tłem zostaje jako source.png. Nie dotyczy stylu texture."},"cfg":{"type":"number","description":"guidance; domyślnie 1.0 (modele destylowane) lub 7.0; LoRA w prompcie: <lora:nazwa:waga>"},
          "model":{"type":"string","description":"nazwa z list_models"},"references":refs,
          "tags":{"type":"array","items":{"type":"string"}},"parent_id":{"type":"string"},
-         "hires_scale":{"type":"number","description":"1<k<=4: dopracowanie w k razy większej rozdzielczości z zachowaniem kompozycji (szkic -> final)"},"hires_strength":{"type":"number","description":"0.05..1, domyślnie 0.4; niżej = wierniej szkicowi"},"attempts":{"type":"integer","minimum":1,"maximum":5,"description":"ile razy ponowić z innym seedem, gdy kontrola jakości wykryje wadę (działa z transparent); domyślnie 2, przy podanym seed 1"},"tileable":{"type":"boolean","description":"natywnie bezszwowy wynik (--circular); domyślnie true dla style=texture"}},
+         "hires_scale":{"type":"number","description":"1<k<=4: dopracowanie w k razy większej rozdzielczości z zachowaniem kompozycji (szkic -> final)"},"hires_strength":{"type":"number","description":"0.05..1, domyślnie 0.4; niżej = wierniej szkicowi"},"attempts":{"type":"integer","minimum":1,"maximum":5,"description":"ile razy ponowić z innym seedem, gdy kontrola jakości wykryje wadę (działa z transparent); domyślnie 2, przy podanym seed 1"},"checks":{"type":"array","items":{"type":"string"},"description":"cechy po angielsku, które muszą być widoczne, np. ['The goblin holds a wooden club']; bez tego model sam wybierze je z promptu, [] wyłącza sprawdzanie zgodności z opisem (działa, gdy get_system_capabilities.assistant nie jest null)"},"tileable":{"type":"boolean","description":"natywnie bezszwowy wynik (--circular); domyślnie true dla style=texture"}},
          "required":["prompt"]}},
       {"name":"search_existing_assets","description":"Szuka już wygenerowanych grafik w lokalnym manifeście (prompt, tagi, styl). Używaj przed generowaniem, żeby nie duplikować pracy.",
        "inputSchema":{"type":"object","properties":{"query":{"type":"string"},"tag":{"type":"string"},"style":{"type":"string"},"limit":{"type":"integer","default":20}}}},
@@ -37,7 +38,72 @@ pub fn tools() -> Value {
        "inputSchema":{"type":"object","properties":{"kind":{"type":"string","enum":["path","terrain"],"default":"path"},"ground_asset_id":{"type":"string"},"ground_prompt":{"type":"string","description":"podłoże, np. 'short green grass'"},"over_asset_id":{"type":"string"},"over_prompt":{"type":"string","description":"droga albo drugi teren, np. 'dry dirt', 'clear water'"},"tile_size":{"type":"integer","default":128,"description":"16..512"},"path_width":{"type":"number","default":0.5,"description":"szerokość drogi jako część kafelka, 0.2..0.8"},"roughness":{"type":"number","default":0.5,"description":"0 = gładki brzeg, 1 = postrzępiony"},"edge":{"type":"number","default":0.3,"description":"przyciemnienie wzdłuż brzegu, 0..1"},"seed":{"type":"integer"},"model":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}}},
       {"name":"get_system_capabilities","description":"Stan sprzętu (GPU/VRAM/profil), workera, kolejki i liczba modeli.","inputSchema":{"type":"object","properties":{}}},
       {"name":"list_models","description":"Lokalne modele: checkpointy, LoRA, VAE, enkodery tekstu, upscalery.","inputSchema":{"type":"object","properties":{}}}
-    ])
+    ]);
+    let Value::Array(mut all) = basic else { unreachable!() };
+    all.extend(plan_and_job_tools());
+    Value::Array(all)
+}
+
+/// Osobno, bo jedna lista przekracza limit zagnieżdżenia makra `json!`.
+fn plan_and_job_tools() -> Vec<Value> {
+    let Value::Array(v) = json!([
+      {"name":"make_game_plan","description":"Plan grafik do całej gry. Z samego `description` listę układa model językowy (get_system_capabilities.assistant; trwa do kilku minut, najlepiej po angielsku). Jako agent możesz ułożyć lepszą listę i podać ją w `items` (wtedy model nie jest potrzebny). Z `id` zmieniasz istniejący plan: gotowe obrazy zostają przy pozycjach, które się nie zmieniły. Niczego jeszcze nie rysuje; potem użyj run_game_plan.",
+       "inputSchema":{"type":"object","properties":{"description":{"type":"string","description":"opis gry"},"style":{"type":"string","description":"wspólny styl po angielsku, np. 'hand-painted fantasy cartoon, bold outlines'"},"id":{"type":"string"},
+         "items":{"type":"array","maxItems":60,"description":"kolejność ma znaczenie: obiekt musi być przed swoimi wersjami i animacjami","items":{"type":"object","properties":{
+           "name":{"type":"string"},"kind":{"type":"string","enum":["object","variants","animation","tileset"]},
+           "prompt":{"type":"string","description":"object: wygląd po angielsku, bez stylu; dla postaci dodaj 'full body, side view'"},
+           "source":{"type":"string","description":"variants, animation: name wcześniejszego obiektu"},
+           "variants":{"type":"array","items":{"type":"string"},"description":"variants: widoczne zmiany, np. ['made of ice']"},
+           "motion":{"type":"string","description":"animation: jak w generate_animation"},"poses":{"type":"array","items":{"type":"string"}},"keep":{"type":"string"},"loop":{"type":"boolean"},
+           "ground":{"type":"string","description":"tileset: podłoże"},"over":{"type":"string","description":"tileset: droga albo drugi teren"},"tiles":{"type":"string","enum":["path","terrain"]}},"required":["name","kind"]}}}}},
+      {"name":"get_game_plan","description":"Stan planu gry: pozycje, ich status (todo|partial|done|failed), pliki, błędy i uwagi kontroli jakości. Bez `id` lista planów.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}},
+      {"name":"run_game_plan","description":"Robi w tle brakujące grafiki z planu, jedna po drugiej; od razu zwraca numer zadania do get_jobs i cancel_job. Po przerwie, błędzie albo wyczerpaniu limitu API uruchom ponownie: zrobi tylko to, czego brakuje.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"only":{"type":"array","items":{"type":"string"},"description":"tylko te pozycje (name)"},"redo":{"type":"boolean","description":"zrób od nowa także gotowe pozycje"},"attempts":{"type":"integer","minimum":1,"maximum":5}},"required":["id"]}},
+      {"name":"start_job","description":"Uruchamia w tle inne narzędzie i od razu zwraca numer zadania, więc długie generowanie nie blokuje rozmowy. Zadania idą po kolei. Znikają po zamknięciu programu, ale gotowe obrazy zostają w bibliotece.","inputSchema":{"type":"object","properties":{"tool":{"type":"string","enum":BACKGROUND},"arguments":{"type":"object"}},"required":["tool","arguments"]}},
+      {"name":"get_jobs","description":"Postęp zadań w tle: status (queued|running|done|failed|cancelled), ukończone i wszystkie obrazy (done/total), bieżący krok, czas, szacowany czas do końca (left_secs) i wynik. Bez `id` wszystkie, od najnowszego. Nie odpytuj częściej niż co kilkanaście sekund.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}},
+      {"name":"cancel_job","description":"Przerywa zadanie w tle. Obrazy ukończone przed przerwaniem zostają.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]}}
+    ]) else { unreachable!() };
+    v
+}
+
+/// Narzędzia, które trwają długo i mogą iść do kolejki.
+const BACKGROUND: [&str; 8] = ["generate_asset", "generate_animation", "generate_variants", "generate_tileset", "generate_model_3d", "upscale_asset", "process_game_asset", "make_game_plan"];
+
+/// Wynik narzędzia bez obrazów: te agent ogląda przez ścieżki z odpowiedzi.
+fn background_result(out: Value) -> Result<Value, String> {
+    let body = out["content"][0]["text"].as_str().and_then(|t| serde_json::from_str::<Value>(t).ok()).unwrap_or_default();
+    if out["isError"] == true { Err(body["error"].as_str().unwrap_or("nieznany błąd").into()) } else { Ok(body) }
+}
+
+fn reply(r: Result<Value, String>) -> Value {
+    match r {
+        Ok(v) => text(&v, false),
+        Err(e) => text(&json!({"error": e}), true),
+    }
+}
+
+/// Narzędzia, które potrzebują kolejki; reszta jest w `call_tool`.
+fn call_with_jobs(core: &Arc<Core>, name: &str, args: Value) -> Value {
+    let id = args["id"].as_str().unwrap_or("").to_string();
+    let started = |job: String| json!({"job_id": job, "next_step": "sprawdzaj postęp przez get_jobs z tym id"});
+    match name {
+        "start_job" => {
+            let tool = args["tool"].as_str().unwrap_or("").to_string();
+            if !BACKGROUND.contains(&tool.as_str()) {
+                return reply(Err(format!("nie można uruchomić w tle narzędzia '{tool}'; dostępne: {}", BACKGROUND.join(", "))));
+            }
+            let a = args["arguments"].clone();
+            let title = ["prompt", "motion", "description", "asset_id", "id"].iter().find_map(|k| a[*k].as_str()).unwrap_or("").chars().take(60).collect::<String>();
+            reply(Ok(started(jobs::submit(core, format!("{tool}: {title}"), move |c| background_result(call_tool(c, &tool, a))))))
+        }
+        "run_game_plan" => match serde_json::from_value::<crate::plan::RunRequest>(args) {
+            Err(e) => reply(Err(format!("niepoprawne argumenty: {e}"))),
+            Ok(req) => reply(core.get_plan(&req.id).map(|p| started(jobs::submit(core, format!("plan: {}", p.title()), move |c| c.run_plan(req))))),
+        },
+        "get_jobs" if id.is_empty() => reply(Ok(json!(core.jobs.list()))),
+        "get_jobs" => reply(core.jobs.get(&id).map(|j| json!(j)).ok_or_else(|| format!("nie ma zadania '{id}'"))),
+        "cancel_job" => reply(core.jobs.cancel(&id).map(|j| json!(j))),
+        _ => call_tool(core, name, args),
+    }
 }
 
 fn text(v: &Value, is_error: bool) -> Value {
@@ -123,6 +189,17 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
                 }
             },
         },
+        "make_game_plan" => match serde_json::from_value(args) {
+            Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
+            Ok(req) => reply(core.make_plan(req).map(|p| core.plan_status(&p))),
+        },
+        "get_game_plan" => match args["id"].as_str() {
+            Some(id) => reply(core.get_plan(id).map(|p| core.plan_status(&p))),
+            None => {
+                let short = |p: &crate::plan::Plan| { let s = core.plan_status(p); json!({"id": p.id, "description": p.description, "done": s["done"], "total": s["total"]}) };
+                text(&json!(core.plans().iter().map(short).collect::<Vec<_>>()), false)
+            }
+        },
         "save_style_preset" => match serde_json::from_value::<crate::core::StylePreset>(args) {
             Err(e) => text(&json!({"error": format!("niepoprawne argumenty: {e}")}), true),
             Ok(p) => match core.save_style(&p) {
@@ -150,7 +227,7 @@ fn call_tool(core: &Core, name: &str, args: Value) -> Value {
 }
 
 /// Obsługa jednej wiadomości JSON-RPC. `None` dla powiadomień (bez odpowiedzi).
-pub fn handle(core: &Core, req: &Value) -> Option<Value> {
+pub fn handle(core: &Arc<Core>, req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
     let method = req.get("method")?.as_str()?;
     let reply = |r: Result<Value, (i32, String)>| {
@@ -171,7 +248,7 @@ pub fn handle(core: &Core, req: &Value) -> Option<Value> {
         "tools/call" => {
             let p = &req["params"];
             let name = p["name"].as_str().unwrap_or("");
-            reply(Ok(call_tool(core, name, p.get("arguments").cloned().unwrap_or(json!({})))))
+            reply(Ok(call_with_jobs(core, name, p.get("arguments").cloned().unwrap_or(json!({})))))
         }
         m if m.starts_with("notifications/") => None,
         m => reply(Err((-32601, format!("nieznana metoda: {m}")))),
@@ -179,7 +256,7 @@ pub fn handle(core: &Core, req: &Value) -> Option<Value> {
 }
 
 /// Pojedyncza wiadomość albo tablica (batch JSON-RPC). `None` gdy same powiadomienia.
-pub fn handle_any(core: &Core, req: &Value) -> Option<Value> {
+pub fn handle_any(core: &Arc<Core>, req: &Value) -> Option<Value> {
     match req.as_array() {
         Some(items) if items.is_empty() => Some(json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"pusty batch"}})),
         Some(items) => {
@@ -294,9 +371,9 @@ mod tests {
     use super::*;
     use crate::config::Config;
 
-    fn core() -> Core {
+    fn core() -> Arc<Core> {
         let dir = std::env::temp_dir().join("truchan-test-mcp");
-        Core::new(Config::default_for(&dir))
+        Arc::new(Core::new(Config::default_for(&dir)))
     }
 
     #[test]
@@ -306,7 +383,9 @@ mod tests {
         assert_eq!(r["result"]["serverInfo"]["name"], "truchan");
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
         let names: Vec<_> = r["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "generate_model_3d", "generate_animation", "generate_variants", "generate_tileset", "get_system_capabilities", "list_models"]);
+        assert_eq!(names, ["generate_asset", "search_existing_assets", "upscale_asset", "process_game_asset", "save_style_preset", "generate_model_3d", "generate_animation", "generate_variants", "generate_tileset", "get_system_capabilities", "list_models", "make_game_plan", "get_game_plan", "run_game_plan", "start_job", "get_jobs", "cancel_job"]);
+        let listed = |n: &&str| names.contains(n);
+        assert!(BACKGROUND.iter().all(listed));
         assert!(handle(&c, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let r = handle(&c, &json!({"jsonrpc":"2.0","id":3,"method":"nope"})).unwrap();
         assert_eq!(r["error"]["code"], -32601);
@@ -327,6 +406,20 @@ mod tests {
         let r: crate::core::GenRequest = serde_json::from_value(json!({"prompt":"x","references":[{"path":"a.png"}]})).unwrap();
         assert_eq!(r.references[0].mode, "img2img");
         assert!((r.references[0].strength - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn background_job_returns_at_once_and_reports_the_error() {
+        let c = core();
+        let call = |name: &str, args: Value| {
+            let r = handle(&c, &json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
+            (serde_json::from_str::<Value>(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap(), r["result"]["isError"] == true)
+        };
+        let id = call("start_job", json!({"tool":"generate_asset","arguments":{"prompt":"x"}})).0["job_id"].as_str().unwrap().to_string();
+        let job = (0..300).map(|_| { std::thread::sleep(std::time::Duration::from_millis(10)); call("get_jobs", json!({"id": id})).0 }).find(|j| j["status"] != "queued" && j["status"] != "running").unwrap();
+        assert!(job["status"] == "failed" && job["error"].as_str().unwrap().contains("brak modeli"), "{job}");
+        assert!(call("start_job", json!({"tool":"start_job","arguments":{}})).1, "zadanie nie uruchamia zadań");
+        assert!(call("cancel_job", json!({"id": id})).1 && call("run_game_plan", json!({"id":"brak"})).1);
     }
 
     #[test]

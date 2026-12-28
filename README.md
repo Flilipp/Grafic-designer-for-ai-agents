@@ -51,10 +51,10 @@ Generowanie idzie przez działający `sd-server` zamiast uruchamiania `sd-cli` p
 ## Zestawy do gry (animacje, warianty, kafelki)
 Zakładka „Zestawy do gry” albo narzędzia MCP. Przykład dla tower defense: `generate_asset` (wieża lub postać, `transparent: true`), potem `generate_variants` (poziomy ulepszeń), `generate_animation` (chód wroga) i `generate_tileset` (droga na trawie).
 
-Modele do animacji i wariantów pobiera (po zgodzie) skrypt, razem około 25 GB. Kafelki działają bez nich.
+Modele pobiera (po zgodzie) skrypt, razem około 28 GB. Kafelki działają bez nich, a obrazy, warianty i animacje z póz można też robić przez API, bez modeli na dysku (niżej).
 ```powershell
 powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1                  # -ListOnly = tylko lista
-powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Only animation  # albo: variants
+powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Only animation  # albo: variants, assistant
 powershell -ExecutionPolicy Bypass -File fetch-game-models.ps1 -Small           # mało miejsca: animacje 8,5 GB, warianty 5,3 GB
 ```
 Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo starsze nie zapisują wideo jako klatek PNG.
@@ -71,7 +71,20 @@ Potrzebna jest aktualna wersja `stable-diffusion.cpp` (`fetch-binaries.ps1`), bo
 
 **Kontrola jakości.** Każdy obiekt bez tła, wariant i animacja jest sprawdzany po wygenerowaniu. Gdy program wykryje wadę, robi kolejną próbę z innym seedem i zostawia najlepszą (`attempts`, 1..5; domyślnie 2, a przy podanym seedzie 1). Wynik jest w `asset.quality` (`passed`, `issues`), a nieudane próby są usuwane.
 - Wykrywa: obiekt ucięty przez krawędź, dwa obiekty zamiast jednego, wariant prawie taki sam jak wzorzec, widok, który nie został obrócony, postać stojącą w miejscu, prawie powtórzoną pozę, zabrudzone tło i skok w miejscu zapętlenia.
-- Nie wykrywa: niezgodności z opisem, brakujących szczegółów i błędów anatomii. To musi ocenić agent albo człowiek na podglądzie.
+- **Zgodność z opisem** sprawdza osobny model, który ogląda obrazy: Qwen3-VL 4B na dysku (`-Only assistant`, 3 GB, działa na procesorze) albo Gemma 4 przez API Cloudflare. Program wybiera z opisu do 6 widocznych cech i pyta o każdą osobno, np. „The goblin holds a wooden club”. Brak cechy to wada, więc obraz jest robiony ponownie. Sprawdzone cechy są w `quality.checked`; własną listę podasz w `checks` (`[]` wyłącza sprawdzanie). W klatkach animacji sprawdzane jest tylko `keep`, bo w pozie broń bywa zasłonięta. Bez tego modelu program działa jak dotąd, tylko nie ocenia zgodności.
+- Nie wykrywa: błędów anatomii, stylu, porównań („większy niż”) i ujęcia. To musi ocenić agent albo człowiek na podglądzie.
+
+**Plan gry** (zakładka „Plan gry” albo `make_game_plan`, `get_game_plan`, `run_game_plan`). Z opisu gry powstaje lista: obiekty, kafelki mapy, poziomy ulepszeń i animacje, a program robi je po kolei. Listę układa ten sam model co wyżej; agent może podać własną w `items`. Przed uruchomieniem przejrzyj ją: model 4B dobrze czyta opisy po angielsku, a z polskich gubi szczegóły. Plan leży w `data\plans\` i pamięta gotowe obrazy, więc po przerwaniu, błędzie albo wyczerpaniu limitu API uruchom go ponownie: zrobi tylko to, czego brakuje. Nieudana pozycja nie zatrzymuje reszty.
+
+**Praca w tle** (`start_job`, `get_jobs`, `cancel_job`; w oknie pasek na dole). Zadania idą po kolei, pokazują liczbę gotowych obrazów, bieżący krok i szacowany czas. Przerwanie zabija trwające liczenie, a ukończone obrazy zostają. Po przerwaniu model ładuje się od nowa. Kolejka znika po zamknięciu programu; plan gry można wtedy uruchomić ponownie.
+
+**API Cloudflare zamiast własnej karty.** W Ustawieniach podaj numer konta i klucz z uprawnieniem Workers AI (albo zmienne `CLOUDFLARE_ACCOUNT_ID` i `CLOUDFLARE_API_TOKEN`). Na liście modeli pojawi się `cloudflare-flux-2-klein-4b`, używany, gdy nie ma modelu na dysku.
+- Działają: obrazy, warianty, animacje z póz, kafelki, plan gry i zgodność z opisem. Nie działają: animacja z wideo, modele 3D, ControlNet, LoRA i `hires_scale`.
+- Darmowy limit to 10 000 jednostek („neuronów”) dziennie, a obraz z jednym wzorcem kosztuje około 110-125, czyli wychodzi około 80-90 obrazów dziennie razem z powtórkami (cennik z grudnia 2026). Małe obrazy kosztują tyle co 1 megapiksel, więc program zamawia większe i zmniejsza.
+- API przyjmuje wzorce mniejsze niż 512x512 px, więc drobne szczegóły obiektu mogą się bardziej zmieniać niż lokalnie.
+- Opisy i obrazy wzorcowe są wysyłane do Cloudflare. Klucz leży w `cloudflare.json` obok danych programu, poza repozytorium.
+
+Stan zgodności z opisem i planu: Qwen3-VL 4B sprawdzono na obrazach FLUX.2 klein z próby; pytany o wszystkie cechy naraz ocenił poprawnie 37 z 38 (odrzucił m.in. miecz zamiast pałki), około 8 s na obraz na 4 rdzeniach. To mała próba: jeden goblin i jedna wieża. Cały plan (6 pozycji, z wyczerpaniem limitu i wznowieniem) przeszedł przez program z podstawionym serwerem API i gotowymi obrazami. Niesprawdzone: prawdziwe API Cloudflare (wymaga konta), jakość obrazów z API, wygląd zakładki „Plan gry” i skrypt pobierania `assistant`.
 
 Stan: kafelki są sprawdzone testami. FLUX.2 klein 4B (Q4) i FastWan 2.2 5B sprawdzono na procesorze, uruchamiając `sd-cli` osobno, a klatki wideo wycięła i złożyła aplikacja.
 - Skiny i poziomy ulepszeń: styl i kształt obiektu się trzymają, ale model potrafi pominąć część opisu.
@@ -111,7 +124,7 @@ stdio (np. Claude Code):
 ```
 HTTP: `POST http://127.0.0.1:8765/mcp`, SSE: `GET /sse` + `POST /messages`. Nasłuch tylko na 127.0.0.1. Tryb bez GUI: `truchan.exe --mcp-http`.
 
-Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `generate_animation`, `generate_variants`, `generate_tileset`, `save_style_preset`, `get_system_capabilities`, `list_models`.
+Narzędzia: `generate_asset`, `search_existing_assets`, `upscale_asset`, `process_game_asset`, `generate_model_3d`, `generate_animation`, `generate_variants`, `generate_tileset`, `make_game_plan`, `get_game_plan`, `run_game_plan`, `start_job`, `get_jobs`, `cancel_job`, `save_style_preset`, `get_system_capabilities`, `list_models`.
 `generate_asset` z `mode=auto` zwraca szybki szkic 512 px i podpowiedź kolejnego kroku. Zatwierdzony szkic powiększasz bez zmiany kompozycji: `upscale_asset` (ESRGAN 4x) albo `generate_asset` z tym samym promptem i seedem, `mode=final`, rozmiarem szkicu i `hires_scale=2` (siła dopracowania `hires_strength`, domyślnie 0.4). Sam `mode=final` w innym rozmiarze daje inną scenę; `final` generuje w pełnej rozdzielczości, a jawne `width`/`height`/`mode` zawsze wygrywają.
 
 ## Bezpieczeństwo i niezawodność

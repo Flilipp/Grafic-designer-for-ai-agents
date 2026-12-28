@@ -12,6 +12,9 @@ pub struct Quality {
     pub attempt: u32,
     pub attempts: u32,
     pub issues: Vec<String>,
+    /// cechy z opisu, które model sprawdził na obrazie; puste = zgodności z opisem nie sprawdzano
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub checked: Vec<String>,
 }
 
 /// Wykryte wady; `penalty` porządkuje próby, gdy żadna nie jest dobra (0 = bez wad).
@@ -192,7 +195,7 @@ pub fn best_of<T>(attempts: u32, mut run: impl FnMut(u32) -> Result<(T, Verdict)
         }
     }
     let (t, v, attempt) = best.expect("co najmniej jedna próba");
-    Ok((t, Quality { passed: v.passed(), attempt, attempts: done, issues: v.issues }))
+    Ok((t, Quality { passed: v.passed(), attempt, attempts: done, issues: v.issues, checked: vec![] }))
 }
 
 /// Seed kolejnej próby: pierwsza używa podanego, następne są powtarzalne.

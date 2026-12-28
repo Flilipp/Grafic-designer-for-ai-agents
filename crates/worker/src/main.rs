@@ -6,7 +6,12 @@ use common::*;
 use std::io::{BufRead, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// Numer bieżącego zadania, do linii z postępem.
+static CURRENT: AtomicU64 = AtomicU64::new(0);
 
 fn main() {
     let mut pool = server::Pool::default();
@@ -19,6 +24,7 @@ fn main() {
         let resp = match serde_json::from_str::<Request>(&line) {
             Ok(r) => {
                 let id = r.id;
+                CURRENT.store(id, Ordering::SeqCst);
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(r.job, &mut pool))).unwrap_or_else(|_| Outcome::Error {
                     kind: "panic".into(),
                     message: "panika w workerze".into(),
@@ -176,10 +182,17 @@ fn exec_raw(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Result<(Stri
         Err(e) => return Err(err("sd_failed", format!("nie można uruchomić procesu: {e}"))),
     };
     // Drenaż potoków w wątkach, inaczej proces potrafi zablokować się na pełnym buforze.
+    let progress = Arc::new(AtomicU64::new(0));
     let drain = |mut r: Box<dyn Read + Send>| {
+        let progress = progress.clone();
         std::thread::spawn(move || {
-            let mut b = Vec::new();
-            let _ = r.read_to_end(&mut b);
+            let (mut b, mut chunk) = (Vec::new(), [0u8; 4096]);
+            while let Ok(n @ 1..) = r.read(&mut chunk) {
+                b.extend_from_slice(&chunk[..n]);
+                if let Some((step, steps)) = parse_step(&String::from_utf8_lossy(&b[b.len().saturating_sub(300)..])) {
+                    progress.store((step as u64) << 32 | steps as u64, Ordering::SeqCst);
+                }
+            }
             String::from_utf8_lossy(&b).into_owned()
         })
     };
@@ -187,6 +200,7 @@ fn exec_raw(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Result<(Stri
     let t_err = drain(Box::new(child.stderr.take().unwrap()));
 
     let deadline = start + Duration::from_secs(timeout_secs.max(1));
+    let mut sent = 0;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -195,7 +209,17 @@ fn exec_raw(mut cmd: Command, out_path: &str, timeout_secs: u64) -> Result<(Stri
                 let _ = child.wait();
                 return Err(err("timeout", format!("proces przekroczył {timeout_secs} s i został zabity")));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+            Ok(None) => {
+                let p = progress.load(Ordering::SeqCst);
+                if p != sent {
+                    sent = p;
+                    let line = Progress { id: CURRENT.load(Ordering::SeqCst), step: (p >> 32) as u32, steps: p as u32 };
+                    // ten sam wątek trzyma blokadę stdout, więc linia nie wmiesza się w odpowiedź
+                    let mut out = std::io::stdout();
+                    let _ = writeln!(out, "{}", serde_json::to_string(&line).unwrap()).and_then(|_| out.flush());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
             Err(e) => return Err(err("sd_failed", e.to_string())),
         }
     };
@@ -260,6 +284,16 @@ fn mesh3d(m: Mesh3dJob) -> Outcome {
     }
 }
 
+/// Ostatni pełny "| 3/20 - " z paska postępu. Paski ładowania wag i kafelków VAE mają setki pozycji: te pomijamy.
+fn parse_step(log: &str) -> Option<(u32, u32)> {
+    log.split(['\r', '\n']).rev().find_map(|seg| {
+        let (left, _) = seg.rsplit_once(" - ")?;
+        let (n, of) = left.rsplit('|').next()?.trim().split_once('/')?;
+        let (n, of) = (n.parse::<u32>().ok()?, of.parse::<u32>().ok()?);
+        (n <= of && (2..=100).contains(&of)).then_some((n, of))
+    })
+}
+
 /// Ostatni "X it/s" lub "X s/it" z paska postępu (segmenty rozdzielone \r lub \n).
 fn parse_speed(log: &str) -> Option<f32> {
     log.split(['\r', '\n']).rev().find_map(|seg| {
@@ -285,6 +319,14 @@ mod tests {
         let v = animate_args(&a);
         assert!(has(&v, "-M", "vid_gen") && has(&v, "--diffusion-model", "w.gguf") && has(&v, "-i", "s.png") && has(&v, "--video-frames", "33"));
         assert!(v.iter().any(|x| x.ends_with("frame_%03d.png")));
+    }
+
+    #[test]
+    fn step_parsing() {
+        assert_eq!(parse_step("  |==>   | 1/4 - 3.50s/it\r  |=====>   | 2/4 - 3.50s/it"), Some((2, 4)));
+        assert_eq!(parse_step("|==>| 2/4 - 1.0it/s\r|===>| 3/"), Some((2, 4)), "ucięta linia czeka na resztę");
+        assert_eq!(parse_step("|####| 300/1127 - 900.00it/s"), None, "ładowanie wag to nie kroki");
+        assert_eq!(parse_step("[INFO ] a.cpp:12 - loading 3/4 - x"), None);
     }
 
     #[test]

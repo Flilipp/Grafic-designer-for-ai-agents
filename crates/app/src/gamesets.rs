@@ -1,6 +1,6 @@
 //! Zestawy grafik do gier: animacja klatkowa, warianty tego samego obiektu, kafelki map.
 use crate::core::{attempts_or, is_flux2_klein, Asset, Core, GenReply, GenRequest, ModelInfo, RefImage};
-use crate::{quality, sprites, tiles};
+use crate::{jobs, quality, sprites, tiles};
 use common::*;
 use image::RgbaImage;
 use rayon::prelude::*;
@@ -184,6 +184,17 @@ fn preset_poses(motion: &str) -> Option<Vec<String>> {
     Some(poses.into_iter().map(|p| if p == SOURCE_POSE { p.to_string() } else { format!("{verb}, {p}") }).collect())
 }
 
+/// Ile klatek trzeba narysować dla ruchu (0 = nie ma gotowych póz, zostaje wideo).
+pub fn pose_count(motion: &str, poses: &[String]) -> u32 {
+    let preset = if poses.is_empty() { preset_poses(motion).unwrap_or_default() } else { poses.to_vec() };
+    preset.iter().filter(|p| p.trim() != SOURCE_POSE).count() as u32
+}
+
+/// W pozie broń albo stopy bywają zasłonięte, więc sprawdzamy tylko to, o co poproszono w `keep`.
+fn keep_claim(keep: Option<&str>) -> Vec<String> {
+    keep.map(|k| k.trim().trim_end_matches('.')).filter(|k| !k.is_empty()).map(|k| format!("The character has {k}")).into_iter().collect()
+}
+
 fn pose_prompt(pose: &str, keep: Option<&str>) -> String {
     let keep = keep.map(|k| k.trim().trim_end_matches('.')).filter(|k| !k.is_empty()).map(|k| format!(" The character always has {k}.")).unwrap_or_default();
     format!(
@@ -311,7 +322,8 @@ impl Core {
 
     /// Obraz postaci + opis ruchu -> klatki PNG bez tła, arkusz, JSON i GIF.
     fn klein_ready(&self) -> bool {
-        self.hw.sd_exe(&self.cfg.bin_dir).is_some() && self.list_models().iter().any(|m| m.kind == "checkpoint" && is_flux2_klein(&m.name))
+        let engine = self.hw.sd_exe(&self.cfg.bin_dir).is_some();
+        self.list_models().iter().any(|m| m.kind == "checkpoint" && is_flux2_klein(&m.name) && (engine || m.is_cloud()))
     }
 
     /// Animacja z póz (FLUX.2 klein) albo z wideo (Wan 2.2).
@@ -374,12 +386,14 @@ impl Core {
 
         let seed = req.seed.filter(|s| *s >= 0).unwrap_or(src.seed.max(0));
         let mut frames: Vec<RgbaImage> = Vec::new();
-        let (mut secs, mut issues, mut tries, mut last) = (0.0, Vec::new(), 1, None);
+        jobs::expect(poses.iter().filter(|p| p.trim() != SOURCE_POSE).count() as u32);
+        let (mut secs, mut issues, mut tries, mut last, mut looked) = (0.0, Vec::new(), 1, None, false);
         for (n, pose) in poses.iter().enumerate() {
             if pose.trim() == SOURCE_POSE {
                 frames.push(standing.clone());
                 continue;
             }
+            jobs::step(format!("{}: klatka {} z {}", req.motion.trim(), n + 1, poses.len()));
             let check = |_: &Asset, img: &RgbaImage| quality::check_pose(&obj, frames.last(), img, is_calm(&req.motion));
             let r = self.generate_checked(GenRequest {
                 prompt: pose_prompt(pose, req.keep.as_deref()),
@@ -393,8 +407,10 @@ impl Core {
                 references: vec![RefImage { path: text(&start_path), mode: "subject".into(), strength: 1.0 }],
                 tags: req.tags.clone(),
                 parent_id: Some(src.id.clone()),
+                checks: Some(keep_claim(req.keep.as_deref())),
                 ..Default::default()
             }, attempts, check, |_, _| ())?;
+            jobs::advance();
             let img = image::open(&r.asset.image_path).map(|i| i.to_rgba8()).map_err(|e| e.to_string());
             // klatka trafia do zestawu, osobny zasób nie jest potrzebny
             let _ = self.delete_asset(&r.asset.id);
@@ -405,6 +421,7 @@ impl Core {
             secs += r.secs;
             if let Some(q) = &r.asset.quality {
                 tries = tries.max(q.attempts);
+                looked |= !q.checked.is_empty();
                 issues.extend(q.issues.iter().map(|i| format!("klatka {}: {i}", n + 1)));
             }
             last = Some(r.asset);
@@ -430,7 +447,7 @@ impl Core {
             tags: req.tags,
             parent_id: Some(src.id),
             refs: vec![],
-            quality: Some(quality::Quality { passed: issues.is_empty(), attempt: 1, attempts: tries, issues }),
+            quality: Some(quality::Quality { passed: issues.is_empty(), attempt: 1, attempts: tries, issues, checked: keep_claim(req.keep.as_deref()).into_iter().filter(|_| looked).collect() }),
             ..last
         };
         self.add_asset(asset.clone()).map_err(|e| format!("zapis manifestu: {e}"))?;
@@ -508,6 +525,8 @@ impl Core {
             }
         }
         let raw = dir.join("video");
+        jobs::expect(1);
+        jobs::step(format!("{}: wideo", req.motion.trim()));
         let job = Job::Animate(AnimateJob {
             sd_exe: text(&sd_exe),
             model_args,
@@ -536,6 +555,7 @@ impl Core {
             Outcome::Error { kind, message } => return Err(format!("[{kind}] {message}")),
             _ => return Err("nieoczekiwana odpowiedź workera".into()),
         };
+        jobs::advance();
         let total = (0..).take_while(|i| raw.join(format!("frame_{i:03}.png")).is_file()).count();
         if total < 2 {
             return Err(format!("model wideo zwrócił {total} klatek"));
@@ -631,8 +651,10 @@ impl Core {
         let source = transparent.then(|| self.object_of(&src, &std::env::temp_dir())).transpose()?;
         // Widoki z gotowej listy porównujemy między sobą, a nie ze źródłem: jeden z nich może być taki jak źródło.
         let mut views: Vec<RgbaImage> = vec![];
+        jobs::expect(list.len() as u32);
         for (n, v) in list.into_iter().enumerate() {
             let view = is_view(&v);
+            jobs::step(format!("wariant: {}", v.chars().take(80).collect::<String>()));
             let check = |_: &Asset, img: &RgbaImage| match &source {
                 Some(_) if view && n < from_preset => views.iter().map(|o| quality::check_variant(o, img, true)).max_by(|a, b| a.penalty.total_cmp(&b.penalty)).unwrap_or_default(),
                 Some(s) => quality::check_variant(s, img, view),
@@ -651,8 +673,12 @@ impl Core {
                 references: vec![RefImage { path: src.image_path.clone(), mode: "subject".into(), strength: 1.0 }],
                 tags: req.tags.iter().cloned().chain(["variant".to_string()]).collect(),
                 parent_id: Some(src.id.clone()),
+                // strony widoku model nie ocenia pewnie, od tego jest porównanie rysunku
+                checks: view.then(Vec::new),
+                check_text: Some(v.clone()),
                 ..Default::default()
             }, attempts, check, stronger);
+            jobs::advance();
             match r {
                 Ok(mut r) => {
                     r.asset = self.update_asset(&r.asset.id, |a| a.prompt = format!("{} | {v}", src.prompt))?;
@@ -663,7 +689,7 @@ impl Core {
                     out.items.push(r);
                 }
                 // brak modelu dotyczy każdego wariantu, więc nie próbujemy dalej
-                Err(e) if out.items.is_empty() => return Err(e),
+                Err(e) if out.items.is_empty() || jobs::cancelled() => return Err(e),
                 Err(e) => out.errors.push(format!("{v}: {e}")),
             }
         }

@@ -8,3 +8,4 @@
 *.ckpt
 *.onnx
 config.json
+cloudflare.json

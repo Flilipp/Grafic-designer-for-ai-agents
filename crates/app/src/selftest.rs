@@ -32,7 +32,7 @@ fn pixels_ok(path: &str) -> Result<f32, String> {
     if sd < 3.0 { Err(format!("obraz jednolity (sd={sd:.2})")) } else { Ok(sd) }
 }
 
-pub fn run_all(core: &Core) -> Vec<TestResult> {
+pub fn run_all(core: &std::sync::Arc<Core>) -> Vec<TestResult> {
     let res = vec![hardware_ipc(core), smoke(core), postprocess(), mcp_loopback(core), model3d(core), lora(core), transparent(core), tileset(core), animation(core), variants(core)];
     // Testy nie zostawiają śladów w bibliotece użytkownika.
     for a in core.assets().into_iter().filter(|a| a.tags.iter().any(|t| t.starts_with("selftest"))) {
@@ -130,7 +130,7 @@ fn postprocess() -> TestResult {
     r(n, Status::Pass, format!("szew {before:.1} -> {after:.1}, mapy PBR i alfa OK"))
 }
 
-fn mcp_loopback(core: &Core) -> TestResult {
+fn mcp_loopback(core: &std::sync::Arc<Core>) -> TestResult {
     let n = "4. MCP loopback";
     let call = |id: u64, method: &str, params: serde_json::Value| mcp::handle(core, &json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}));
     let Some(init) = call(1, "initialize", json!({})) else { return r(n, Status::Fail, "brak odpowiedzi initialize") };
@@ -389,7 +389,7 @@ fn model3d(core: &Core) -> TestResult {
 }
 
 /// CLI: wypisuje wyniki, zwraca kod wyjścia (1 gdy cokolwiek FAIL).
-pub fn run_cli(core: &Core) -> i32 {
+pub fn run_cli(core: &std::sync::Arc<Core>) -> i32 {
     let res = run_all(core);
     for t in &res {
         println!("[{:?}] {} - {}", t.status, t.name, t.detail);

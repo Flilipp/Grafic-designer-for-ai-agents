@@ -1,4 +1,5 @@
 use crate::core::{Core, GenReply, GenRequest, RefImage};
+use crate::jobs;
 use crate::selftest::{self, Status, TestResult};
 use eframe::egui;
 use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
@@ -7,6 +8,7 @@ use std::sync::{atomic::{AtomicBool, Ordering}, mpsc, Arc, Mutex};
 enum Tab {
     Generate,
     GameSets,
+    Plan,
     Library,
     Diagnostics,
     Settings,
@@ -21,6 +23,8 @@ struct Cache {
     styles: Vec<String>,
     assets: Vec<crate::core::Asset>,
     model3d: bool,
+    plans: Vec<crate::plan::Plan>,
+    assistant: bool,
 }
 
 impl Cache {
@@ -33,6 +37,8 @@ impl Cache {
             styles: core.styles().into_iter().map(|s| s.name).collect(),
             assets: core.assets(),
             model3d: core.model3d_ready(),
+            plans: core.plans(),
+            assistant: crate::assistant::Assistant::engine(&core.cfg).is_some(),
         }
     }
 }
@@ -86,7 +92,31 @@ impl Default for SetsForm {
     }
 }
 
+/// Pola zakładki „Plan gry”.
+#[derive(Default)]
+struct PlanForm {
+    description: String,
+    /// otwarty plan, edytowany w oknie do czasu zapisania
+    open: Option<crate::plan::Plan>,
+    /// pola list (warianty, pozy) jako tekst, żeby dało się wpisać nowy wiersz
+    lines: Vec<String>,
+    changed: bool,
+    status: String,
+    rx: Option<mpsc::Receiver<Result<crate::plan::Plan, String>>>,
+}
+
+impl PlanForm {
+    fn show(&mut self, p: crate::plan::Plan) {
+        self.lines = p.items.iter().map(|i| if i.kind == crate::plan::Kind::Animation { i.poses.join("\n") } else { i.variants.join("\n") }).collect();
+        self.description = p.description.clone();
+        (self.open, self.changed) = (Some(p), false);
+    }
+}
+
 pub struct GuiApp {
+    plan: PlanForm,
+    account: crate::cloud::Account,
+    account_status: String,
     sets: SetsForm,
     viewer: Option<Viewer>,
     /// (ścieżka GLB, tytuł) do otwarcia w następnej klatce
@@ -123,6 +153,9 @@ fn uri(p: &str) -> String {
 impl GuiApp {
     pub fn new(core: Arc<Core>) -> Self {
         GuiApp {
+            plan: PlanForm::default(),
+            account: crate::cloud::Account::load(&core.cfg.cloudflare_file).unwrap_or_default(),
+            account_status: String::new(),
             sets: SetsForm::default(),
             viewer: None,
             pending_view: std::env::var("TRUCHAN_VIEW").ok().map(|p| (p, "z linii poleceń".to_string())),
@@ -130,6 +163,7 @@ impl GuiApp {
             core,
             tab: match std::env::var("TRUCHAN_TAB").as_deref() {
                 Ok("sets") => Tab::GameSets,
+                Ok("plan") => Tab::Plan,
                 Ok("library") => Tab::Library,
                 Ok("diag") => Tab::Diagnostics,
                 Ok("settings") => Tab::Settings,
@@ -174,10 +208,13 @@ impl GuiApp {
             ..Default::default()
         };
         let (tx, rx) = mpsc::channel();
-        let (core, ctx) = (self.core.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(core.generate(req));
+        let ctx = ctx.clone();
+        jobs::submit(&self.core, format!("obraz: {}", req.prompt.chars().take(60).collect::<String>()), move |c| {
+            let r = c.generate(req);
+            let failed = r.as_ref().err().cloned();
+            let _ = tx.send(r);
             ctx.request_repaint();
+            failed.map_or(Ok(serde_json::Value::Null), Err)
         });
         self.rx = Some(rx);
         self.status = "Generowanie...".into();
@@ -318,12 +355,15 @@ impl GuiApp {
         });
     }
 
-    fn run_set(&mut self, ctx: &egui::Context, work: impl FnOnce(&Core) -> Result<(String, Vec<String>), String> + Send + 'static) {
+    fn run_set(&mut self, ctx: &egui::Context, title: &str, work: impl FnOnce(&Core) -> Result<(String, Vec<String>), String> + Send + 'static) {
         let (tx, rx) = mpsc::channel();
-        let (core, ctx) = (self.core.clone(), ctx.clone());
-        std::thread::spawn(move || {
-            let _ = tx.send(work(&core));
+        let ctx = ctx.clone();
+        jobs::submit(&self.core, title, move |c| {
+            let r = work(c);
+            let failed = r.as_ref().err().cloned();
+            let _ = tx.send(r);
             ctx.request_repaint();
+            failed.map_or(Ok(serde_json::Value::Null), Err)
         });
         self.sets.rx = Some(rx);
         self.sets.status = "Pracuję...".into();
@@ -331,7 +371,13 @@ impl GuiApp {
 
     fn sets_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         use crate::gamesets::{AnimationRequest, TilesetRequest, VariantsRequest};
-        if let Some(Ok(r)) = self.sets.rx.as_ref().map(|rx| rx.try_recv()) {
+        let r = match self.sets.rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(r)) => Some(r),
+            // zadanie anulowane, zanim się zaczęło
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Some(Err(jobs::CANCELLED.into())),
+            _ => None,
+        };
+        if let Some(r) = r {
             self.sets.rx = None;
             match r {
                 Ok((msg, shown)) => (self.sets.status, self.sets.shown) = (msg, shown),
@@ -384,7 +430,7 @@ impl GuiApp {
                 if ui.add_enabled(!busy && picked && (self.cache.animation || self.cache.variants) && !(self.sets.motion.trim().is_empty() && self.sets.poses.trim().is_empty()), egui::Button::new("Zrób animację")).clicked() {
                     let s = &self.sets;
                     let req = AnimationRequest { asset_id: Some(s.source.clone()), motion: s.motion.clone(), frames: Some(s.frames), fps: Some(s.fps), looped: Some(s.looped), method: Some(["auto", "poses", "video"][s.method].into()), poses: s.poses.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect(), keep: Some(s.keep.clone()), frame_size: Some(s.frame_size), ..Default::default() };
-                    self.run_set(ctx, move |c| {
+                    self.run_set(ctx, "animacja", move |c| {
                         let r = c.generate_animation(req)?;
                         Ok((with_warnings(format!("Zapisano: {}", r.preview), &r.warnings), vec![r.asset.sprites["gif"].clone(), r.preview]))
                     });
@@ -416,7 +462,7 @@ impl GuiApp {
             let list: Vec<String> = self.sets.variants.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
             if ui.add_enabled(!busy && picked && self.cache.variants && !(list.is_empty() && self.sets.preset.is_empty()), egui::Button::new("Zrób warianty")).clicked() {
                 let req = VariantsRequest { asset_id: self.sets.source.clone(), variants: list, preset: (!self.sets.preset.is_empty()).then(|| self.sets.preset.clone()), ..Default::default() };
-                self.run_set(ctx, move |c| {
+                self.run_set(ctx, "warianty", move |c| {
                     let r = c.generate_variants(req)?;
                     let notes: Vec<String> = r.errors.iter().cloned().chain(r.items.iter().filter(|i| !i.warnings.is_empty()).map(|i| format!("{}: {}", i.asset.id, i.warnings.join("; ")))).collect();
                     Ok((with_warnings(format!("Gotowe warianty: {}", r.items.len()), &notes), r.items.into_iter().map(|i| i.asset.image_path).collect()))
@@ -448,11 +494,238 @@ impl GuiApp {
             if ui.add_enabled(ok, egui::Button::new("Zrób kafelki")).clicked() {
                 let s = &self.sets;
                 let req = TilesetRequest { kind: Some(s.kind.clone()), ground_prompt: Some(s.ground.clone()), over_prompt: Some(s.over.clone()), tile_size: Some(s.tile_size), path_width: Some(s.path_width), roughness: Some(s.roughness), ..Default::default() };
-                self.run_set(ctx, move |c| {
+                self.run_set(ctx, "kafelki mapy", move |c| {
                     let r = c.generate_tileset(req)?;
                     let sheet = r.asset.image_path.clone();
                     Ok((with_warnings(format!("Zapisano: {sheet}"), &r.warnings), vec![r.preview, sheet]))
                 });
+            }
+        });
+    }
+
+    /// Pasek na dole okna: trwające i czekające zadania z postępem i przyciskiem przerwania.
+    fn jobs_panel(&mut self, ctx: &egui::Context) {
+        let active: Vec<_> = self.core.jobs.list().into_iter().rev().filter(|j| matches!(j.status, jobs::Status::Running | jobs::Status::Queued)).collect();
+        if active.is_empty() {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(500));
+        let time = |s: f32| format!("{}:{:02}", s as u32 / 60, s as u32 % 60);
+        egui::TopBottomPanel::bottom("jobs").show(ctx, |ui| {
+            for j in active.iter().take(4) {
+                ui.horizontal(|ui| {
+                    if ui.button("Przerwij").clicked() {
+                        let _ = self.core.jobs.cancel(&j.id);
+                    }
+                    if j.status == jobs::Status::Queued {
+                        ui.label(format!("czeka: {}", j.title));
+                        return;
+                    }
+                    // część bieżącego obrazu też przesuwa pasek
+                    let part = j.inner.map_or(0.0, |(n, of)| n as f32 / of.max(1) as f32);
+                    let left = j.left_secs.map_or(String::new(), |s| format!(", zostało ok. {}", time(s)));
+                    let text = format!("{} z {} | {}{left}", j.done, j.total, time(j.secs));
+                    ui.add(egui::ProgressBar::new(((j.done as f32 + part) / j.total.max(1) as f32).min(1.0)).desired_width(260.0).text(text));
+                    ui.label(format!("{} | {}", j.title, j.step));
+                });
+            }
+            if active.len() > 4 {
+                ui.label(format!("i jeszcze {} w kolejce", active.len() - 4));
+            }
+        });
+    }
+
+    /// Zapisuje zmiany z okna; None = lista ma błąd (opis w `status`).
+    fn save_open_plan(&mut self) -> Option<String> {
+        use crate::plan::Kind;
+        let p = self.plan.open.as_ref()?;
+        if !self.plan.changed {
+            return Some(p.id.clone());
+        }
+        let mut items = p.items.clone();
+        for (i, text) in items.iter_mut().zip(&self.plan.lines) {
+            let list: Vec<String> = text.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+            match i.kind {
+                Kind::Variants => i.variants = list,
+                Kind::Animation => i.poses = list,
+                _ => {}
+            }
+        }
+        match self.core.make_plan(crate::plan::PlanRequest { id: Some(p.id.clone()), items, style: Some(p.style.clone()), ..Default::default() }) {
+            Ok(p) => {
+                let id = p.id.clone();
+                self.plan.show(p);
+                self.plan.status = "Zapisano plan".into();
+                Some(id)
+            }
+            Err(e) => {
+                self.plan.status = format!("Błąd: {e}");
+                None
+            }
+        }
+    }
+
+    fn plan_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        use crate::plan::{Item, Kind, PlanRequest, RunRequest};
+        let r = match self.plan.rx.as_ref().map(|rx| rx.try_recv()) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(mpsc::TryRecvError::Disconnected)) => Some(Err(jobs::CANCELLED.into())),
+            _ => None,
+        };
+        if let Some(r) = r {
+            self.plan.rx = None;
+            match r {
+                Ok(p) => {
+                    self.plan.status = format!("Lista ma {} pozycji. Popraw ją, jeśli trzeba, i uruchom.", p.items.len());
+                    self.plan.show(p);
+                }
+                Err(e) => self.plan.status = format!("Błąd: {e}"),
+            }
+            self.cache = Cache::load(&self.core);
+        }
+        // zadanie w tle dopisuje wyniki do pliku: pokazujemy je, dopóki użytkownik nie zmienia listy
+        if !self.plan.changed {
+            if let Some(p) = self.plan.open.as_ref().and_then(|o| self.cache.plans.iter().find(|p| p.id == o.id)).cloned() {
+                self.plan.show(p);
+            }
+        }
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let current = self.plan.open.as_ref().map_or("nowy plan".to_string(), |p| p.title());
+                let mut pick = None;
+                egui::ComboBox::from_id_salt("plan_pick").width(420.0).selected_text(current).show_ui(ui, |ui| {
+                    if ui.selectable_label(self.plan.open.is_none(), "nowy plan").clicked() {
+                        pick = Some(None);
+                    }
+                    for p in &self.cache.plans {
+                        if ui.selectable_label(self.plan.open.as_ref().is_some_and(|o| o.id == p.id), p.title()).clicked() {
+                            pick = Some(Some(p.clone()));
+                        }
+                    }
+                });
+                match pick {
+                    Some(Some(p)) => self.plan.show(p),
+                    Some(None) => self.plan = PlanForm::default(),
+                    None => {}
+                }
+            });
+            if self.plan.open.is_none() {
+                ui.label("Opis gry: jaka to gra, jakie są postacie, budynki, przeciwnicy i mapa (najlepiej po angielsku)");
+                ui.add(egui::TextEdit::multiline(&mut self.plan.description).desired_rows(5).desired_width(f32::INFINITY).hint_text("Fantasy tower defense. Archer, mage and cannon towers with 3 levels. Goblins with wooden clubs walk along a road through a meadow."));
+                ui.horizontal(|ui| {
+                    let ok = self.plan.rx.is_none() && self.cache.assistant && !self.plan.description.trim().is_empty();
+                    if ui.add_enabled(ok, egui::Button::new("Ułóż listę grafik")).clicked() {
+                        let (tx, rx) = mpsc::channel();
+                        let (ctx, description) = (ctx.clone(), self.plan.description.clone());
+                        jobs::submit(&self.core, "układanie planu gry", move |c| {
+                            let r = c.make_plan(PlanRequest { description, ..Default::default() });
+                            let failed = r.as_ref().err().cloned();
+                            let _ = tx.send(r);
+                            ctx.request_repaint();
+                            failed.map_or(Ok(serde_json::Value::Null), Err)
+                        });
+                        self.plan.rx = Some(rx);
+                        self.plan.status = "Układam listę...".into();
+                    }
+                    if self.plan.rx.is_some() {
+                        ui.spinner();
+                    }
+                    ui.label(&self.plan.status);
+                });
+                if !self.cache.assistant {
+                    ui.colored_label(egui::Color32::YELLOW, "Brak modelu do czytania opisów: podaj konto Cloudflare w ustawieniach albo uruchom fetch-game-models.ps1 -Only assistant");
+                }
+                return;
+            }
+            let mut save = false;
+            let mut run: Option<RunRequest> = None;
+            ui.horizontal(|ui| {
+                save = ui.add_enabled(self.plan.changed, egui::Button::new("Zapisz zmiany")).clicked();
+                if ui.button("Zrób brakujące grafiki").clicked() {
+                    run = Some(RunRequest::default());
+                }
+                ui.label(&self.plan.status);
+            });
+            let Some(p) = self.plan.open.as_mut() else { return };
+            for w in &p.warnings {
+                ui.colored_label(egui::Color32::YELLOW, w);
+            }
+            let mut changed = false;
+            ui.horizontal(|ui| {
+                ui.label("styl wszystkich grafik");
+                changed |= ui.add(egui::TextEdit::singleline(&mut p.style).desired_width(420.0)).changed();
+            });
+            let assets = &self.cache.assets;
+            let mut remove = None;
+            for (n, i) in p.items.iter_mut().enumerate() {
+                ui.separator();
+                let made: Vec<_> = i.results.values().filter_map(|id| assets.iter().find(|a| a.id == *id)).collect();
+                ui.horizontal(|ui| {
+                    let kind = match i.kind { Kind::Object => "obiekt", Kind::Variants => "wersje", Kind::Animation => "animacja", Kind::Tileset => "kafelki mapy" };
+                    ui.strong(format!("{} ({kind}{})", i.name, if i.source.is_empty() { String::new() } else { format!(" z: {}", i.source) }));
+                    if ui.small_button("zrób od nowa").clicked() {
+                        run = Some(RunRequest { only: vec![i.name.clone()], redo: true, ..Default::default() });
+                    }
+                    if ui.small_button("usuń z planu").clicked() {
+                        remove = Some(n);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let mut line = |ui: &mut egui::Ui, name: &str, v: &mut String, w: f32| {
+                        ui.label(name);
+                        changed |= ui.add(egui::TextEdit::singleline(v).desired_width(w)).changed();
+                    };
+                    match i.kind {
+                        Kind::Object => line(ui, "wygląd", &mut i.prompt, 640.0),
+                        Kind::Animation => {
+                            line(ui, "ruch", &mut i.motion, 260.0);
+                            line(ui, "zachowaj", &mut i.keep, 260.0);
+                        }
+                        Kind::Tileset => {
+                            line(ui, "podłoże", &mut i.ground, 240.0);
+                            line(ui, "droga / drugi teren", &mut i.over, 240.0);
+                        }
+                        Kind::Variants => {}
+                    }
+                });
+                if i.kind == Kind::Variants {
+                    ui.label("każda wersja w osobnym wierszu");
+                    changed |= ui.add(egui::TextEdit::multiline(&mut self.plan.lines[n]).desired_rows(2).desired_width(640.0)).changed();
+                }
+                if let Some(e) = &i.error {
+                    ui.colored_label(egui::Color32::LIGHT_RED, e);
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for a in &made {
+                        ui.add(egui::Image::new(uri(a.sprites.get("gif").or(a.sprites.get("preview")).unwrap_or(&a.thumb_path))).max_height(110.0));
+                    }
+                });
+                for q in made.iter().filter_map(|a| a.quality.as_ref()).flat_map(|q| &q.issues) {
+                    ui.colored_label(egui::Color32::YELLOW, q);
+                }
+            }
+            if let Some(n) = remove {
+                p.items.remove(n);
+                self.plan.lines.remove(n);
+                changed = true;
+            }
+            ui.separator();
+            if ui.button("Dodaj obiekt").clicked() {
+                // na początku, bo wersje i animacje muszą być po swoim obiekcie
+                p.items.insert(0, Item { name: format!("object_{}", p.items.len() + 1), ..Default::default() });
+                self.plan.lines.insert(0, String::new());
+                changed = true;
+            }
+            self.plan.changed |= changed;
+            if save || run.is_some() {
+                let id = self.save_open_plan();
+                if let (Some(mut r), Some(id)) = (run, id) {
+                    r.id = id;
+                    let title = format!("plan: {}", self.plan.open.as_ref().map_or(String::new(), |p| p.title()));
+                    jobs::submit(&self.core, title, move |c| c.run_plan(r));
+                    self.plan.status = "Pracuję, postęp jest na dole okna".into();
+                }
+                self.cache = Cache::load(&self.core);
             }
         });
     }
@@ -537,6 +810,26 @@ impl GuiApp {
         ui.label(format!("MCP HTTP: http://127.0.0.1:{}/mcp (SSE: /sse)", self.core.cfg.http_port));
         ui.label("Zmiana ścieżek/portu: edytuj config.json obok exe i uruchom ponownie.");
         ui.separator();
+        ui.heading("Generowanie przez API Cloudflare");
+        ui.label("Bez modeli na dysku i bez karty graficznej. Opisy i obrazy wzorcowe są wtedy wysyłane do Cloudflare. Darmowe konto ma dzienny limit.");
+        ui.horizontal(|ui| {
+            ui.label("numer konta (Account ID)");
+            ui.add(egui::TextEdit::singleline(&mut self.account.account_id).desired_width(260.0));
+        });
+        ui.horizontal(|ui| {
+            ui.label("klucz API (uprawnienie Workers AI)");
+            ui.add(egui::TextEdit::singleline(&mut self.account.token).password(true).desired_width(260.0));
+            if ui.button("Zapisz konto").clicked() {
+                self.account_status = match self.account.save(&self.core.cfg.cloudflare_file) {
+                    Ok(()) if self.account.token.trim().is_empty() => "Usunięto dane konta".into(),
+                    Ok(()) => "Zapisano; model cloudflare-flux-2-klein-4b jest na liście modeli".into(),
+                    Err(e) => format!("Błąd: {e}"),
+                };
+                self.cache = Cache::load(&self.core);
+            }
+        });
+        ui.label(&self.account_status);
+        ui.separator();
         ui.heading("Profil stylu projektu");
         ui.horizontal(|ui| {
             ui.label("nazwa");
@@ -576,7 +869,12 @@ impl eframe::App for GuiApp {
             self.cache = Cache::load(&self.core);
         }
         if let Some(rx) = &self.rx {
-            if let Ok(res) = rx.try_recv() {
+            let res = match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err(jobs::CANCELLED.into())),
+                Err(mpsc::TryRecvError::Empty) => None,
+            };
+            if let Some(res) = res {
                 match res {
                     Ok(r) => {
                         self.status = "Gotowe".into();
@@ -605,14 +903,17 @@ impl eframe::App for GuiApp {
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.tab, Tab::Generate, "Generuj");
                 ui.selectable_value(&mut self.tab, Tab::GameSets, "Zestawy do gry");
+                ui.selectable_value(&mut self.tab, Tab::Plan, "Plan gry");
                 ui.selectable_value(&mut self.tab, Tab::Library, "Biblioteka");
                 ui.selectable_value(&mut self.tab, Tab::Diagnostics, "Diagnostyka / Testy");
                 ui.selectable_value(&mut self.tab, Tab::Settings, "Ustawienia");
             });
         });
+        self.jobs_panel(ctx);
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Generate => self.generate_tab(ui, ctx),
             Tab::GameSets => self.sets_tab(ui, ctx),
+            Tab::Plan => self.plan_tab(ui, ctx),
             Tab::Library => self.library_tab(ui),
             Tab::Diagnostics => self.diagnostics_tab(ui),
             Tab::Settings => self.settings_tab(ui),
@@ -694,5 +995,68 @@ impl GuiApp {
         if !open {
             self.viewer = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Bez karty i okna: sprawdza, że każda zakładka się rysuje, także z planem i trwającym zadaniem.
+    #[test]
+    fn every_tab_draws_without_a_window() {
+        let dir = std::env::temp_dir().join(format!("truchan-gui-{}", std::process::id()));
+        let core = Arc::new(Core::new(crate::config::Config::default_for(&dir)));
+        let items = serde_json::from_value(serde_json::json!([
+            {"name": "goblin", "prompt": "a goblin"}, {"name": "map", "kind": "tileset", "ground": "grass", "over": "dirt"},
+            {"name": "skins", "kind": "variants", "source": "goblin", "variants": ["a", "b"]}, {"name": "walk", "kind": "animation", "source": "goblin", "motion": "walking"}])).unwrap();
+        let p = core.make_plan(crate::plan::PlanRequest { description: "gra".into(), items, ..Default::default() }).unwrap();
+        let (tx, rx) = mpsc::channel::<()>();
+        let job = jobs::submit(&core, "długie zadanie", move |_| {
+            jobs::expect(3);
+            jobs::inner(1, 4);
+            let _ = rx.recv();
+            Ok(serde_json::Value::Null)
+        });
+        while core.jobs.get(&job).unwrap().inner.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let mut app = GuiApp::new(core.clone());
+        let ctx = egui::Context::default();
+        let mut texts = String::new();
+        let mut draw = |app: &mut GuiApp| {
+            let out = ctx.run(Default::default(), |ctx| {
+                app.jobs_panel(ctx);
+                egui::CentralPanel::default().show(ctx, |ui| match app.tab {
+                    Tab::Generate => app.generate_tab(ui, ctx),
+                    Tab::GameSets => app.sets_tab(ui, ctx),
+                    Tab::Plan => app.plan_tab(ui, ctx),
+                    Tab::Library => app.library_tab(ui),
+                    Tab::Diagnostics => app.diagnostics_tab(ui),
+                    Tab::Settings => app.settings_tab(ui),
+                });
+            });
+            texts.extend(out.shapes.iter().filter_map(|s| if let egui::Shape::Text(t) = &s.shape { Some(format!("{}\n", t.galley.text())) } else { None }));
+        };
+        for t in [Tab::Generate, Tab::GameSets, Tab::Library, Tab::Diagnostics, Tab::Settings, Tab::Plan] {
+            app.tab = t;
+            draw(&mut app);
+        }
+        app.plan.show(p.clone());
+        draw(&mut app);
+        draw(&mut app);
+        for t in ["Przerwij", "długie zadanie", "Generowanie przez API Cloudflare", "Ułóż listę grafik", "goblin (obiekt)", "skins (wersje z: goblin)"] {
+            assert!(texts.contains(t), "brak napisu '{t}'");
+        }
+        // zmiana w oknie trafia do planu, a błędna lista zostaje w oknie z opisem błędu
+        app.plan.lines[2] = "made of ice\n\nmade of gold".into();
+        app.plan.changed = true;
+        assert_eq!(app.save_open_plan().as_ref(), Some(&p.id));
+        assert_eq!(core.get_plan(&p.id).unwrap().items[2].variants, ["made of ice", "made of gold"]);
+        app.plan.lines[2] = String::new();
+        app.plan.changed = true;
+        assert!(app.save_open_plan().is_none() && app.plan.status.contains("skins"));
+        drop(tx);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

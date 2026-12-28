@@ -135,6 +135,14 @@ pub struct Response {
     pub outcome: Outcome,
 }
 
+/// Postęp trwającego zadania (krok, liczba kroków): osobna linia przed `Response`.
+#[derive(Serialize, Deserialize, Debug, Clone)]
+pub struct Progress {
+    pub id: u64,
+    pub step: u32,
+    pub steps: u32,
+}
+
 /// `<lora:nazwa:waga>` w prompcie -> (prompt bez znaczników, [(nazwa, waga)]); brak wagi = 1.0.
 pub fn parse_lora_tags(prompt: &str) -> (String, Vec<(String, f32)>) {
     let (mut out, mut loras, mut rest) = (String::new(), Vec::new(), prompt);

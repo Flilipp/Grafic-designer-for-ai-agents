@@ -1,9 +1,13 @@
+mod assistant;
+mod cloud;
 mod config;
 mod core;
 mod gamesets;
 mod gui;
 mod hw;
+mod jobs;
 mod mcp;
+mod plan;
 mod postprocess;
 mod preview;
 mod quality;

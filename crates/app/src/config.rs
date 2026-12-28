@@ -17,6 +17,9 @@ pub struct Config {
     /// po tylu sekundach bezczynności serwer zwalnia wagi z VRAM/RAM
     #[serde(default = "default_idle")]
     pub sd_server_idle_secs: u32,
+    /// numer konta i klucz API Cloudflare (zakładka Ustawienia); osobny plik, żeby klucz nie trafił do config.json
+    #[serde(default = "default_cloudflare")]
+    pub cloudflare_file: PathBuf,
 }
 
 fn default_true() -> bool {
@@ -25,6 +28,10 @@ fn default_true() -> bool {
 
 fn default_idle() -> u32 {
     300
+}
+
+fn default_cloudflare() -> PathBuf {
+    home().join("cloudflare.json")
 }
 
 fn default_3d() -> PathBuf {
@@ -72,6 +79,7 @@ impl Config {
             three_d_dir: home.join("3d"),
             use_sd_server: true,
             sd_server_idle_secs: 300,
+            cloudflare_file: home.join("cloudflare.json"),
         }
     }
 
