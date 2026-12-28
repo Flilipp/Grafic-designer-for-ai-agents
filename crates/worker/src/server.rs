@@ -305,6 +305,9 @@ fn build_body(g: &GenJob, read_b64: impl Fn(&str) -> Result<String, String>) -> 
         body["init_image"] = json!(read_b64(i)?);
         body["strength"] = json!(g.strength);
     }
+    if !g.ref_images.is_empty() {
+        body["ref_images"] = json!(g.ref_images.iter().map(|r| read_b64(r)).collect::<Result<Vec<_>, _>>()?);
+    }
     if let (Some(_), Some(ci)) = (&g.control_net, &g.control_image) {
         body["control_image"] = json!(read_b64(ci)?);
         body["control_strength"] = json!(g.control_strength);
@@ -533,6 +536,15 @@ mod tests {
         assert_eq!(b["hires"]["scale"], 2.0);
         assert_eq!(b["control_image"], "B64(edges.png)");
         assert_eq!(b["control_type"], "canny");
+    }
+
+    #[test]
+    fn body_carries_reference_images() {
+        let mut g = job();
+        g.ref_images = vec!["a.png".into(), "b.png".into()];
+        let b = build_body(&g, |p| Ok(format!("B64({p})"))).unwrap();
+        assert_eq!(b["ref_images"], json!(["B64(a.png)", "B64(b.png)"]));
+        assert!(b.get("init_image").is_none());
     }
 
     #[test]

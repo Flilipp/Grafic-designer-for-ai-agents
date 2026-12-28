@@ -122,6 +122,34 @@ pub fn remove_background(img: &RgbImage, tolerance: f32, strip_shadows: bool) ->
             }
         }
     }
+    // Tło zamknięte wewnątrz obiektu (np. między rękami a uniesioną bronią). Tylko duże i niemal idealnie w kolorze tła:
+    // białka oczu i odblaski mają ten sam kolor, ale zajmują najwyżej ok. 0,2% obrazu.
+    let mut seen = is_bg.clone();
+    for start in 0..wi * hi {
+        if seen[start] || dist(start % wi, start / wi) > tolerance {
+            continue;
+        }
+        seen[start] = true;
+        let (mut blob, mut next) = (vec![start], 0);
+        while next < blob.len() {
+            let (x, y) = (blob[next] % wi, blob[next] / wi);
+            next += 1;
+            for (dx, dy) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && (nx as usize) < wi && (ny as usize) < hi {
+                    let j = ny as usize * wi + nx as usize;
+                    if !seen[j] && dist(nx as usize, ny as usize) <= tolerance {
+                        seen[j] = true;
+                        blob.push(j);
+                    }
+                }
+            }
+        }
+        let exact = blob.iter().filter(|i| dist(*i % wi, *i / wi) < 8.0).count();
+        if blob.len() * 500 > wi * hi && exact * 10 >= blob.len() * 8 {
+            blob.iter().for_each(|i| is_bg[*i] = true);
+        }
+    }
     RgbaImage::from_fn(w, h, |x, y| {
         let (xi, yi) = (x as usize, y as usize);
         let p = img.get_pixel(x, y).0;
@@ -302,5 +330,17 @@ mod tests {
         assert_eq!(img.get_pixel(40, 40).0[3], 255, "obiekt zostaje");
         assert_eq!(img.get_pixel(70, 40).0[3], 0, "drzazga znika");
         assert_eq!(img.get_pixel(3, 3).0[3], 0, "plamka znika");
+    }
+
+    #[test]
+    fn large_enclosed_background_is_removed_but_small_white_details_stay() {
+        // rama 60x60 z tłem w środku i małą białą plamką ("okiem") na brzegu ramy
+        let img = RgbImage::from_fn(100, 100, |x, y| {
+            let frame = (20..80).contains(&x) && (20..80).contains(&y) && !((35..65).contains(&x) && (35..65).contains(&y));
+            let eye = (25..29).contains(&x) && (25..29).contains(&y);
+            if frame && !eye { Rgb([90, 60, 40]) } else { Rgb([254, 254, 254]) }
+        });
+        let cut = remove_background(&img, 40.0, true);
+        assert_eq!([(50, 50), (27, 27), (22, 50), (5, 5)].map(|(x, y)| cut.get_pixel(x, y).0[3]), [0, 255, 255, 0]);
     }
 }
