@@ -1,0 +1,40 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#16231d">
+<meta name="description" content="Zielona Horda: strategiczna gra tower defense w przeglądarce.">
+<title>Zielona Horda</title>
+<link rel="icon" href="assets/ikona.png">
+<link rel="preload" href="assets/atlas.webp" as="image">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="js/main.js"></script>
+</head>
+<body>
+<div id="game">
+  <header>
+    <div class="stat" title="Życia zamku"><b class="heart">♥</b><span id="lives">20</span></div>
+    <div class="stat gold" title="Złoto"><i class="coin"></i><span id="gold">0</span></div>
+    <div class="stat"><small>Fala</small><span id="wave">0/25</span></div>
+    <div class="stat score"><small>Wynik</small><span id="score">0</span></div>
+    <button id="call" class="cta"></button>
+    <div class="group" id="speeds" role="group" aria-label="Szybkość gry">
+      <button id="pause" aria-label="Pauza" title="Pauza (spacja)">❚❚</button><button data-v="1">1x</button><button data-v="2">2x</button><button data-v="3">3x</button>
+    </div>
+    <button id="mute" title="Dźwięk (M)"></button>
+    <button id="menuBtn">Menu</button>
+  </header>
+  <main id="stage"><canvas id="c" aria-label="Plansza gry"></canvas></main>
+  <aside><div id="shop"></div><div id="info"></div></aside>
+</div>
+<div id="menu" class="screen">
+  <h1>Zielona Horda</h1>
+  <div class="panel">
+    <div id="maps"></div>
+    <div class="row"><div class="group" id="diffs" role="group" aria-label="Poziom trudności"></div><button id="start" class="cta" disabled>Wczytywanie…</button></div>
+  </div>
+</div>
+<div id="dialog" class="screen" hidden><div class="panel box"></div></div>
+</body>
+</html>
